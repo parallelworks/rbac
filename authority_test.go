@@ -9109,6 +9109,206 @@ func TestAChangeToMembersWalksTheActorsGrantsOnceWhateverScopesItReaches(t *test
 	}
 }
 
+// Nor where it holds a grant of its own on each scope too, which tells each scope's grants apart:
+// it walks those every scope holds once, and each scope's own apart. Indexed for each, adding a
+// member to a group granted a role on 5,000 clusters, by an actor holding conditional grants of 300
+// roles giving it on the tenant, ending after, and a grant on each cluster, took 4.7 s, against 1.4 s
+// without the grants on the clusters.
+func TestAChangeToMembersWalksTheActorsGrantsOnceBesideAGrantOfItsOwnOnEachScope(t *testing.T) {
+	const r, s = 100, 50
+	const cond = `resource.id != "z"`
+	var catalog []rbac.RoleDefinition
+	for i := range r {
+		catalog = append(catalog, rbac.RoleDefinition{ID: rbac.Role(fmt.Sprint("cluster.giving", i)), Permissions: []rbac.Permission{rbac.Permission(fmt.Sprintf("cluster:p%03d", i)), login}, ResourceTypes: []string{"cluster"}})
+	}
+	h := grouped(t, func(c *rbac.Config) { c.Catalog = append(slices.Clone(c.Catalog), catalog...) })
+	ctx := t.Context()
+	mgr := h.as(t, "mgr")
+	h.join(t, "dan", "bob")
+	h.groups(t, "one", "many")
+	root := rbac.TenantRoot("t1")
+	power := grant(root, "cluster.admin", rbac.User, "mgr")
+	power.Condition = rbac.Condition{Expression: cond}
+	h.seed(t, grant(root, "group.members", rbac.User, "mgr"), power)
+	for _, q := range []struct {
+		sql  string
+		args []any
+	}{
+		{
+			`INSERT INTO rbac_grants (tenant, scope_type, scope_id, principal_kind, principal_id, role, condition, expires_at)
+			SELECT 't1', 'tenant', 't1', 'user', 'mgr', 'cluster.giving' || i, 'resource.id != "x' || i || '"', $2 FROM generate_series(0, $1::int - 1) AS i`,
+			[]any{r, h.now.Add(3 * time.Hour)},
+		},
+		{
+			`INSERT INTO rbac_grants (tenant, scope_type, scope_id, principal_kind, principal_id, role, condition, expires_at)
+			SELECT 't1', 'cluster', 'c' || i, 'group', CASE WHEN i = 0 THEN 'one' ELSE 'many' END, 'cluster.login', $2, $3 FROM generate_series(0, $1::int) AS i`,
+			[]any{s, cond, h.now.Add(time.Hour)},
+		},
+		// The actor's own on each cluster: one unconditional, as an owner holds, and one ending after.
+		{
+			`INSERT INTO rbac_grants (tenant, scope_type, scope_id, principal_kind, principal_id, role)
+			SELECT 't1', 'cluster', 'c' || i, 'user', 'mgr', 'cluster.sudo' FROM generate_series(0, $1::int) AS i`,
+			[]any{s},
+		},
+		{
+			`INSERT INTO rbac_grants (tenant, scope_type, scope_id, principal_kind, principal_id, role, condition, expires_at)
+			SELECT 't1', 'cluster', 'c' || i, 'user', 'mgr', 'cluster.giving0', 'resource.id != "y"', $2 FROM generate_series(0, $1::int) AS i`,
+			[]any{s, h.now.Add(2 * time.Hour)},
+		},
+	} {
+		if _, err := h.pool.Exec(ctx, q.sql, q.args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	walked, entries := 0, 0
+	rbac.SetWalkingGrants(t, func(k int) { walked += k })
+	rbac.SetReadingEntries(t, func(k int) { entries += k })
+	adding := func(group, id string) (int, int) {
+		t.Helper()
+		walked, entries = 0, 0
+		if err := h.authz.ChangeMembers(ctx, mgr, "t1", []rbac.Member{{Group: group, Principal: identity(id)}}, nil); err != nil {
+			t.Fatal(err)
+		}
+		return walked, entries
+	}
+	one, oneRead := adding("one", "dan")
+	many, manyRead := adding("many", "bob")
+	t.Logf("walked %d grants and read %d entries adding a member to a group granted a role on one cluster, and %d and %d to one granted it on %d", one, oneRead, many, manyRead, s)
+	if many-one >= s*r || manyRead-oneRead >= s*r {
+		t.Errorf("adding a member to a group granted a role on one cluster walked %d grants and read %d entries of roles and what the constraints answered, and %d and %d to one granted it on %d, by an actor holding conditional grants of %d roles giving it on the tenant, ending after, and grants of its own on each cluster",
+			one, oneRead, many, manyRead, s, r)
+	}
+}
+
+// Nor does it ask, for each scope it reaches, each role of the actor's grants giving nothing asked
+// whether it gives what deciding the roles granted there asks, where they are other roles on each:
+// whether one gives something a grant of a role asks is found once for the call. Adding a member to
+// a group granted, on each of 1,000 clusters, other roles of 10, by an actor holding conditional
+// grants of 300 roles giving one permission each, nothing asked, took 12.1 s, where one granted
+// the same roles on each took 1.3 s.
+func TestAChangeToMembersAsksEachRoleOnceWhateverRolesItReachesOnEachScope(t *testing.T) {
+	const l, o, s = 6, 50, 50
+	const cond = `resource.id != "z"`
+	var listers, odd []rbac.RoleDefinition
+	for i := range l {
+		listers = append(listers, rbac.RoleDefinition{ID: rbac.Role(fmt.Sprint("cluster.lister", i)), Permissions: []rbac.Permission{grantC}, ResourceTypes: []string{"cluster"}, GrantableRoles: []rbac.Role{"cluster.login"}})
+	}
+	for i := range o {
+		odd = append(odd, rbac.RoleDefinition{ID: rbac.Role(fmt.Sprint("cluster.odd", i)), Permissions: []rbac.Permission{rbac.Permission(fmt.Sprintf("cluster:odd%d", i))}, ResourceTypes: []string{"cluster"}})
+	}
+	h := grouped(t, func(c *rbac.Config) { c.Catalog = append(append(slices.Clone(c.Catalog), listers...), odd...) })
+	ctx := t.Context()
+	mgr := h.as(t, "mgr")
+	h.join(t, "dan", "bob")
+	h.groups(t, "one", "many")
+	root := rbac.TenantRoot("t1")
+	gs := []rbac.Grant{grant(root, "group.members", rbac.User, "mgr"), grant(root, "cluster.admin", rbac.User, "mgr")}
+	for _, role := range odd {
+		g := grant(root, role.ID, rbac.User, "mgr")
+		g.Condition = rbac.Condition{Expression: `resource.id != "odd"`}
+		g.ExpiresAt = h.now.Add(3 * time.Hour)
+		gs = append(gs, g)
+	}
+	// "one" holds the first lister on c0, and "many", on each of s clusters more, those of the bits
+	// of its number, so few clusters hold the same.
+	for i := range s + 1 {
+		for j, role := range listers {
+			if i == 0 && j > 0 || i > 0 && (i+1)&(1<<j) == 0 {
+				continue
+			}
+			g := grant(rbac.Scope{Type: "cluster", ID: fmt.Sprint("c", i)}, role.ID, rbac.Group, "many")
+			if i == 0 {
+				g.Principal.ID = "one"
+			}
+			g.Condition = rbac.Condition{Expression: cond}
+			g.ExpiresAt = h.now.Add(time.Hour)
+			gs = append(gs, g)
+		}
+	}
+	h.seed(t, gs...)
+	entries := 0
+	rbac.SetReadingEntries(t, func(k int) { entries += k })
+	adding := func(group, id string) int {
+		t.Helper()
+		entries = 0
+		if err := h.authz.ChangeMembers(ctx, mgr, "t1", []rbac.Member{{Group: group, Principal: identity(id)}}, nil); err != nil {
+			t.Fatal(err)
+		}
+		return entries
+	}
+	one, many := adding("one", "dan"), adding("many", "bob")
+	t.Logf("read %d entries adding a member to a group granted a role on one cluster, and %d to one granted others on %d", one, many, s)
+	if many-one >= s*o {
+		t.Errorf("adding a member to a group granted a role on one cluster read %d entries of roles and what the constraints answered, and %d to one granted other roles of %d on each of %d, beside conditional grants of %d roles giving nothing asked, ending after",
+			one, many, l, s, o)
+	}
+}
+
+// Nor does it look up each permission asked among the roles giving it, for each scope it reaches
+// where the roles granted there are each its own, while a role of the actor's grants giving
+// nothing asked is left to find: each role is asked about what is asked where it gives fewer.
+// Adding a member to a group granted a role of its own on each of 200 clusters, each listing the
+// same, by an actor holding conditional grants of 300 roles giving one permission each, took 2.8 s,
+// where one granted the same role on each took 0.6 s.
+func TestAChangeToMembersAsksEachRoleWhatEachScopesRoleAsksWhereItGivesFewer(t *testing.T) {
+	const r, p, o, s = 20, 100, 20, 50
+	const cond = `resource.id != "z"`
+	listed := rbac.RoleDefinition{ID: "cluster.listed", ResourceTypes: []string{"cluster"}}
+	for i := range p {
+		listed.Permissions = append(listed.Permissions, rbac.Permission(fmt.Sprintf("cluster:p%03d", i)))
+	}
+	catalog := []rbac.RoleDefinition{listed}
+	for i := range s + 1 {
+		catalog = append(catalog, rbac.RoleDefinition{ID: rbac.Role(fmt.Sprint("cluster.lister", i)), Permissions: []rbac.Permission{grantC}, ResourceTypes: []string{"cluster"}, GrantableRoles: []rbac.Role{listed.ID}})
+	}
+	var held []rbac.RoleDefinition
+	for i := range r {
+		held = append(held, rbac.RoleDefinition{ID: rbac.Role(fmt.Sprint("cluster.giving", i)), Permissions: listed.Permissions, ResourceTypes: []string{"cluster"}})
+	}
+	for i := range o {
+		held = append(held, rbac.RoleDefinition{ID: rbac.Role(fmt.Sprint("cluster.odd", i)), Permissions: []rbac.Permission{rbac.Permission(fmt.Sprintf("cluster:odd%d", i))}, ResourceTypes: []string{"cluster"}})
+	}
+	h := grouped(t, func(c *rbac.Config) { c.Catalog = append(append(slices.Clone(c.Catalog), catalog...), held...) })
+	ctx := t.Context()
+	mgr := h.as(t, "mgr")
+	h.join(t, "dan", "bob")
+	h.groups(t, "one", "many")
+	root := rbac.TenantRoot("t1")
+	gs := []rbac.Grant{grant(root, "group.members", rbac.User, "mgr"), grant(root, "cluster.admin", rbac.User, "mgr")}
+	for _, role := range held {
+		g := grant(root, role.ID, rbac.User, "mgr")
+		g.Condition = rbac.Condition{Expression: cond}
+		g.ExpiresAt = h.now.Add(3 * time.Hour)
+		gs = append(gs, g)
+	}
+	for i := range s + 1 {
+		g := grant(rbac.Scope{Type: "cluster", ID: fmt.Sprint("c", i)}, catalog[1+i].ID, rbac.Group, "many")
+		if i == 0 {
+			g.Principal.ID = "one"
+		}
+		g.Condition = rbac.Condition{Expression: cond}
+		g.ExpiresAt = h.now.Add(time.Hour)
+		gs = append(gs, g)
+	}
+	h.seed(t, gs...)
+	entries := 0
+	rbac.SetReadingEntries(t, func(k int) { entries += k })
+	adding := func(group, id string) int {
+		t.Helper()
+		entries = 0
+		if err := h.authz.ChangeMembers(ctx, mgr, "t1", []rbac.Member{{Group: group, Principal: identity(id)}}, nil); err != nil {
+			t.Fatal(err)
+		}
+		return entries
+	}
+	one, many := adding("one", "dan"), adding("many", "bob")
+	t.Logf("read %d entries adding a member to a group granted a role on one cluster, and %d to one granted a role of its own on each of %d", one, many, s)
+	if many-one >= 4*s*p {
+		t.Errorf("adding a member to a group granted a role on one cluster read %d entries of roles and what the constraints answered, and %d to one granted a role of its own, each listing a role of %d permissions, on each of %d, by an actor holding conditional grants of %d roles giving them and of %d giving nothing asked, ending after",
+			one, many, p, s, r, o)
+	}
+}
+
 // Nor does a deny binding the actor have it read, for each scope a change reaches, every permission
 // of each role it holds, to index the deny by them: one listing a permission none of them gives,
 // on the tenant, had adding a member to a group granted a role on 200 clusters, by a manager

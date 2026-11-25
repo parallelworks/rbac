@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"iter"
 	"maps"
 	"regexp"
 	"slices"
@@ -1139,14 +1140,25 @@ type heldIndex struct {
 	common    *heldCommon
 	commonFor []holding
 	shared    bool
+	// baseAt are where in held the grants common is of are, nil where they are its first; ownAt where
+	// the others are, those on the scope itself, which own is found of apart. Where they are, kinds,
+	// lasting, unread, latest and giving are common's, positions in common's grants, and giving this
+	// one's, of both (givingAt).
+	baseAt, ownAt []int
+	own           *heldIndex
 }
 
 // heldCommon is what the authorities of a call holding the same grants, as on each scope a change
 // to members reaches where the actor holds them all on the tenant, share of their index: found for
 // each, adding a member to a group granted a role on 5,000 clusters, by an actor holding conditional
 // grants of 300 roles on the tenant, walked them all for each, twice, 5.9 s, where one without them
-// took 0.4 s. ending is the grants readEnding reads for each list of ends (endingKey), as though
-// none were read, so readAt reads, of them, those each authority hasn't.
+// took 0.4 s. It is of the grants above the scope, where some hold grants on the scope itself too,
+// each found apart (heldIndex.own): keyed by all of them, one grant of the actor's on each cluster
+// left every scope its own, and adding a member to a group granted a role on 5,000 clusters, by an
+// actor holding such grants of 300 roles and one on each cluster, took 4.7 s, against 1.4 s without
+// those. ending is the grants readEnding reads for each list of ends (endingKey), as though none
+// were read, so readAt reads, of them, those each authority hasn't; and gives whether each kind of
+// grant gives each permission on a type, of those on the scopes themselves too.
 type heldCommon struct {
 	kinds   map[roleCarrier][]int
 	lasting map[roleCarrier]lasting
@@ -1154,8 +1166,16 @@ type heldCommon struct {
 	unreadN int
 	latest  map[Role]time.Time
 	giving  map[permissionOn][]int
-	ending  map[string][]int
+	given   map[permissionOn]lasting
+	ending  map[string]*endingRead
+	gives   map[kindOn]bool
 	apart   bool
+}
+
+// kindOn is a kind of grant and a permission on a type.
+type kindOn struct {
+	roleCarrier
+	permissionOn
 }
 
 // powersLasting is givenLasting of the power to change grants on scopes of a type (powerLasting).
@@ -1191,9 +1211,9 @@ func (au authority) indexed() *heldIndex {
 	if c := ix.common; c != nil && sameHeld(ix.commonFor, au.held) && au.reads.count() == 0 {
 		if c.kinds == nil {
 			var own heldIndex
-			own.build(au.held)
+			own.build(ix.atAll(au.held, ix.baseAt, len(au.held)-len(ix.ownAt)))
 			c.kinds, c.lasting, c.unread, c.unreadN, c.latest = own.kinds, own.lasting, own.unread, own.unreadN, own.latest
-			c.giving, c.ending = own.giving, map[string][]int{}
+			c.giving, c.given, c.ending, c.gives = own.giving, map[permissionOn]lasting{}, map[string]*endingRead{}, map[kindOn]bool{}
 			// Grants are read without their conditions; any read already are this one's alone.
 			c.apart = len(own.read) > 0
 		}
@@ -1204,16 +1224,58 @@ func (au authority) indexed() *heldIndex {
 		ix.held, ix.kinds, ix.lasting, ix.unread, ix.unreadN, ix.latest = au.held, c.kinds, c.lasting, c.unread, c.unreadN, c.latest
 		ix.giving, ix.shared = c.giving, true
 		ix.read, ix.given, ix.powers, ix.readTo = map[string][]int{}, map[permissionOn]givenLasting{}, map[permissionOn]powersLasting{}, map[Role]time.Time{}
+		if len(ix.ownAt) > 0 {
+			own := &heldIndex{}
+			own.build(ix.atAll(au.held, ix.ownAt, len(ix.ownAt)))
+			if len(own.read) > 0 {
+				ix.build(au.held)
+				return ix
+			}
+			ix.own, ix.giving, ix.unreadN = own, map[permissionOn][]int{}, c.unreadN+own.unreadN
+		}
 		return ix
 	}
 	ix.build(au.held)
 	return ix
 }
 
+// atAll is the n grants of held at positions at, or its first n where at is nil.
+func (ix *heldIndex) atAll(held []holding, at []int, n int) []holding {
+	if at == nil {
+		return held[:n:n]
+	}
+	gs := make([]holding, len(at))
+	for j, i := range at {
+		gs[j] = held[i]
+	}
+	return gs
+}
+
+// atBase is where in held the grants at positions at in common's are, in order.
+func (ix *heldIndex) atBase(at []int) []int {
+	if !ix.shared || ix.baseAt == nil {
+		return at
+	}
+	out := make([]int, len(at))
+	for j, i := range at {
+		out[j] = ix.baseAt[i]
+	}
+	return out
+}
+
+// atOwn is where in held the grants at positions at in own's are, in order.
+func (ix *heldIndex) atOwn(at []int) []int {
+	out := make([]int, len(at))
+	for j, i := range at {
+		out[j] = ix.ownAt[i]
+	}
+	return out
+}
+
 // build finds ix of held alone.
 func (ix *heldIndex) build(held []holding) {
 	walkingGrants(len(held))
-	ix.shared = false
+	ix.shared, ix.own = false, nil
 	ix.held, ix.kinds, ix.unread, ix.unreadN = held, map[roleCarrier][]int{}, map[Role][]int{}, 0
 	ix.read, ix.lasting, ix.giving, ix.given = map[string][]int{}, map[roleCarrier]lasting{}, map[permissionOn][]int{}, map[permissionOn]givenLasting{}
 	ix.powers, ix.latest, ix.readTo = map[permissionOn]powersLasting{}, map[Role]time.Time{}, map[Role]time.Time{}
@@ -1270,16 +1332,65 @@ func (au authority) givingAt(p Permission, resourceType string) []int {
 	ix, k := au.indexed(), permissionOn{p, resourceType}
 	at, ok := ix.giving[k]
 	if !ok {
-		for _, of := range ix.kinds {
-			if gives(au.roles, au.held[of[0]], p, resourceType) {
-				at = append(at, of...)
+		if ix.own == nil {
+			at = au.kindsGiving(ix.kinds, func(i int) int { return i }, k, nil)
+		} else {
+			// Those above the scope as every authority holding them found them, and its own.
+			c := ix.common
+			base, found := c.giving[k]
+			if !found {
+				base = au.kindsGiving(c.kinds, ix.atBase1, k, nil)
+				c.giving[k] = base
 			}
+			own := au.kindsGiving(ix.own.kinds, func(i int) int { return ix.ownAt[i] }, k, c.gives)
+			ix.own.giving[k] = own
+			at = mergeSorted(ix.atBase(base), ix.atOwn(own))
 		}
-		// In the order held is, as cheapestFirst keeps the order of those it can't tell apart.
-		slices.Sort(at)
 		ix.giving[k] = at
 	}
 	return at
+}
+
+// kindsGiving is the positions of kinds, of grants at those positions in held, whose kind gives k,
+// in order: whether one does read from known where it is kept.
+func (au authority) kindsGiving(kinds map[roleCarrier][]int, in func(int) int, k permissionOn, known map[kindOn]bool) []int {
+	var at []int
+	for kind, of := range kinds {
+		g, ok := known[kindOn{kind, k}]
+		if !ok {
+			g = gives(au.roles, au.held[in(of[0])], k.p, k.t)
+			if known != nil {
+				known[kindOn{kind, k}] = g
+			}
+		}
+		if g {
+			at = append(at, of...)
+		}
+	}
+	// In the order held is, as cheapestFirst keeps the order of those it can't tell apart.
+	slices.Sort(at)
+	return at
+}
+
+// atBase1 is where in held the grant at position i in common's is.
+func (ix *heldIndex) atBase1(i int) int {
+	if !ix.shared || ix.baseAt == nil {
+		return i
+	}
+	return ix.baseAt[i]
+}
+
+// mergeSorted is a and b, each in order, together in order.
+func mergeSorted(a, b []int) []int {
+	out := make([]int, 0, len(a)+len(b))
+	for len(a) > 0 && len(b) > 0 {
+		if a[0] < b[0] {
+			out, a = append(out, a[0]), a[1:]
+		} else {
+			out, b = append(out, b[0]), b[1:]
+		}
+	}
+	return append(append(out, a...), b...)
 }
 
 // givenFor is how long the grants giving p on a resource type last (givenLasting), found again only
@@ -1290,9 +1401,26 @@ func (au authority) givenFor(p Permission, resourceType string) givenLasting {
 	if gl, ok := ix.given[k]; ok && gl.reads == au.reads.count() {
 		return gl
 	}
-	walkingGrants(len(at))
 	gl := givenLasting{reads: au.reads.count(), at: at}
-	for _, i := range at {
+	walk := at
+	if ix.own != nil {
+		// Those above the scope as every authority holding them found them, and its own.
+		c := ix.common
+		always, ok := c.given[k]
+		if !ok {
+			base := c.giving[k]
+			walkingGrants(len(base))
+			for _, i := range base {
+				if g := au.held[ix.atBase1(i)]; !g.conditional {
+					always = always.with(g)
+				}
+			}
+			c.given[k] = always
+		}
+		gl.always, walk = always, ix.atOwn(ix.own.giving[k])
+	}
+	walkingGrants(len(walk))
+	for _, i := range walk {
 		if g := au.held[i]; !g.conditional {
 			gl.always = gl.always.with(g)
 		}
@@ -1743,6 +1871,22 @@ func (a *Authorizer) authoritiesIn(ctx context.Context, q DB, actor Subject, ten
 	}
 	aus := make([]authority, len(on))
 	common := map[string]*heldCommon{}
+	// Where many scopes hold the same grants above them, they share what of the index is found of
+	// those, each finding its own on the scope itself apart (heldCommon).
+	baseAt, ownAt, bases := make([][]int, len(on)), make([][]int, len(on)), make([]string, len(on))
+	sharing := map[string]int{}
+	for i := range on {
+		var above []int
+		for j, k := range heldAt[i] {
+			if held[k].scope == paths[i][0] {
+				ownAt[i] = append(ownAt[i], j)
+			} else {
+				above, baseAt[i] = append(above, k), append(baseAt[i], j)
+			}
+		}
+		bases[i] = positionsKey(above)
+		sharing[bases[i]]++
+	}
 	for i, r := range on {
 		heldOn := make([]holding, len(heldAt[i]))
 		for j, k := range heldAt[i] {
@@ -1755,10 +1899,19 @@ func (a *Authorizer) authoritiesIn(ctx context.Context, q DB, actor Subject, ten
 		aus[i] = a.authorityOf(ctx, q, actor, r, heldOn, deniedOn[i], exemptOn[i], b, excluded)
 		aus[i].values, aus[i].subjects = values, parsed
 		k := positionsKey(heldAt[i])
-		if common[k] == nil {
-			common[k] = &heldCommon{}
+		ck := k
+		if len(ownAt[i]) > 0 && len(baseAt[i]) > 0 && sharing[bases[i]] > 1 {
+			ck = bases[i]
+			aus[i].index.ownAt = ownAt[i]
+			// Where the others are all after them, the grants common is of are at their own positions.
+			if baseAt[i][len(baseAt[i])-1] >= len(baseAt[i]) {
+				aus[i].index.baseAt = baseAt[i]
+			}
 		}
-		aus[i].index.common, aus[i].index.commonFor = common[k], aus[i].held
+		if common[ck] == nil {
+			common[ck] = &heldCommon{}
+		}
+		aus[i].index.common, aus[i].index.commonFor = common[ck], aus[i].held
 		if len(a.cfg.Constraints) > 0 || len(deniedOn[i]) > 0 || len(exemptOn[i]) > 0 {
 			continue
 		}
@@ -2225,56 +2378,205 @@ func (au authority) readEnding(ends []ending) {
 	// each sooner end, so the roles giving a permission are read from the soonest end asking it, and
 	// each permission is looked up once.
 	ends = slices.SortedStableFunc(slices.Values(ends), func(x, y ending) int { return x.until.Compare(y.until) })
-	// What one authority holding the same grants found, unless SetRole checks a role it defines.
-	var key string
-	if ix.shared && au.defining == nil && au.roles.givers != nil {
-		key = endingKey(ends)
-		if at, ok := ix.common.ending[key]; ok {
-			au.readAt(at)
-			au.readTo(ends)
-			return
-		}
-	}
 	gv := au.roles.givers
 	if gv == nil {
 		gv = newGivers()
 	}
-	// Each role of the unread grants that some end could read, with a grant ending at or after the
-	// soonest, is asked first whether it gives the first permission the soonest end's role gives,
-	// as a role giving what a change asks mostly does: those that do are read from it, and only
-	// the others are found through the roles giving each permission (givers), so where they give
-	// what it asks, their permissions aren't read. Nor are those another authority of the call
-	// found to give nothing the same roles ask (givers.none). left are those left to find.
-	from, looked := map[Role]time.Time{}, map[Permission]bool{}
-	first := ends[0].def.Permissions
 	// Only where every authority of the call asks the same of a role: one SetRole checks names the
 	// role it defines as it will be.
-	keep, asked := au.roles.givers != nil && au.defining == nil, ""
-	if keep {
-		asked = endsKey(ends)
-	}
-	var left []Role
-	for role, unread := range ix.unread {
-		// Those read since are let go of, but where the authorities holding the same grants share
-		// them: of those it finds there, readAt reads those this one hasn't.
-		if !ix.shared {
-			unread = slices.DeleteFunc(unread, func(i int) bool { return au.held[i].Condition.Expression != "" })
-			if len(unread) == 0 {
-				delete(ix.unread, role)
-				continue
-			}
-			ix.unread[role] = unread
+	keep := au.roles.givers != nil && au.defining == nil
+	own := ix.own
+	// The latest end of a role's unread grants, of those above the scope and on it.
+	latest := func(role Role) time.Time {
+		l := ix.latest[role]
+		if own != nil && own.latest[role].After(l) {
+			l = own.latest[role]
 		}
+		return l
+	}
+	// What one authority holding the same grants found, of them, unless SetRole checks a role it
+	// defines; and of those of roles of which it holds unread grants on the scope itself too, what
+	// it finds itself.
+	if ix.shared && keep {
+		key := endingKey(ends)
+		m, ok := ix.common.ending[key]
+		if !ok {
+			from := au.finding(ends, maps.Keys(ix.unread), func(role Role) time.Time { return ix.latest[role] }, gv, keep)
+			m = &endingRead{of: map[Role][]int{}}
+			for role, until := range from {
+				unread := ix.unread[role]
+				walkingGrants(len(unread))
+				for _, i := range unread {
+					if g := au.held[ix.atBase1(i)]; !g.ends.IsZero() && !g.ends.Before(until) {
+						m.of[role], m.at = append(m.of[role], i), append(m.at, i)
+					}
+				}
+			}
+			slices.Sort(m.at)
+			ix.common.ending[key] = m
+		}
+		at := ix.atBase(m.at)
+		if own != nil && len(own.unread) > 0 {
+			drop := map[int]bool{}
+			at = nil
+			from := au.finding(ends, maps.Keys(own.unread), latest, gv, keep)
+			for role := range own.unread {
+				for _, i := range m.of[role] {
+					drop[i] = true
+				}
+				if until, ok := from[role]; ok {
+					at = append(at, au.endingAt(ix.unread[role], ix.atBase1, until)...)
+					at = append(at, au.endingAt(own.unread[role], func(i int) int { return ix.ownAt[i] }, until)...)
+				}
+			}
+			for _, i := range m.at {
+				if !drop[i] {
+					at = append(at, ix.atBase1(i))
+				}
+			}
+			slices.Sort(at)
+		}
+		au.readAt(at)
+		au.readTo(ends)
+		return
+	}
+	roles := func(yield func(Role) bool) {
+		for role, unread := range ix.unread {
+			// Those read since are let go of, but where the authorities holding the same grants share
+			// them: of those it finds there, readAt reads those this one hasn't.
+			if !ix.shared {
+				unread = slices.DeleteFunc(unread, func(i int) bool { return au.held[i].Condition.Expression != "" })
+				if len(unread) == 0 {
+					delete(ix.unread, role)
+					continue
+				}
+				ix.unread[role] = unread
+			}
+			if !yield(role) {
+				return
+			}
+		}
+		if own != nil {
+			for role := range own.unread {
+				if _, found := ix.unread[role]; !found && !yield(role) {
+					return
+				}
+			}
+		}
+	}
+	var at []int
+	for role, until := range au.finding(ends, roles, latest, gv, keep) {
+		at = append(at, au.endingAt(ix.unread[role], ix.atBase1, until)...)
+		if own != nil {
+			at = append(at, au.endingAt(own.unread[role], func(i int) int { return ix.ownAt[i] }, until)...)
+		}
+	}
+	slices.Sort(at)
+	au.readAt(at)
+	au.readTo(ends)
+}
+
+// endingRead is what readEnding found of the grants authorities holding the same grants share,
+// for a list of ends: the positions in theirs of those to read, as though none were read, and of
+// those, each role's.
+type endingRead struct {
+	at []int
+	of map[Role][]int
+}
+
+// endingAt is where in held, of the grants at positions unread, at where in held each is, are those
+// ending at or after until.
+func (au authority) endingAt(unread []int, at func(int) int, until time.Time) []int {
+	walkingGrants(len(unread))
+	var out []int
+	for _, i := range unread {
+		if g := au.held[at(i)]; !g.ends.IsZero() && !g.ends.Before(until) {
+			out = append(out, at(i))
+		}
+	}
+	return out
+}
+
+// finding finds, of roles, those whose unread grants, ending last at latest, deciding some of ends
+// can tell apart by their ends, and how soon each is first read: from the soonest of the ends with
+// a grant ending at or after it that asks a permission it gives.
+func (au authority) finding(ends []ending, roles iter.Seq[Role], latest func(Role) time.Time, gv *givers, keep bool) map[Role]time.Time {
+	// Each role, with a grant ending at or after the soonest, is asked first whether it gives the
+	// first permission the soonest end's role gives, as a role giving what a change asks mostly
+	// does, unless another authority of the call found whether it gives something that role asks
+	// (givers.found), or that it gives nothing the roles of the ends it could be read for ask:
+	// those that do are read from it, and only the others are found from what each end asks. left
+	// are those left to find.
+	from := map[Role]time.Time{}
+	first := ends[0].def.Permissions
+	var left []Role
+	for role := range roles {
 		r, known := au.roles.role(role)
 		switch {
-		case !known || ix.latest[role].Before(ends[0].until):
+		case !known || latest(role).Before(ends[0].until):
+		case keep && gv.found[ends[0].def.ID][role]:
+			from[role] = ends[0].until
+		case keep && gv.givesNone(role, ends, latest(role)):
 		case len(first) > 0 && au.roles.givesAny(role, r, first[0]):
 			from[role] = ends[0].until
-		case keep && gv.none[asked][role]:
+			if keep {
+				gv.keep(role, ends[:1], true)
+			}
 		default:
-			gv.add(au.roles, role)
 			left = append(left, role)
 		}
+	}
+	if len(left) > 0 {
+		au.readFrom(ends, left, latest, from, gv, keep)
+	}
+	return from
+}
+
+// readFrom finds, of the roles left, how soon each is first read (readEnding): from the soonest of
+// ends asking a permission it gives, of those no later than the latest of its grants. Each is asked
+// about what each end asks, looking up the fewer of its permissions and those asked among the
+// others, where its permissions for each end are no more than those asked; the others are found
+// from the roles giving each permission asked. Whether one gives something an end asks is kept for
+// the end's role (givers.found), as what deciding a grant of a role asks turns on it alone
+// (asking), so another scope of the call granting it asks no more. Kept only for the ends together,
+// a role giving nothing asked, where a group was granted other roles on each cluster, had adding a
+// member to it on 1,000 clusters look up every permission asked among the roles giving it for
+// each, 12.1 s, where one granted the same roles on each took 1.3 s; and on 200 clusters, each
+// granted a role of its own, 2.8 s, against 0.6 s.
+func (au authority) readFrom(ends []ending, left []Role, latest func(Role) time.Time, from map[Role]time.Time, gv *givers, keep bool) {
+	asks := make([]map[Permission]bool, len(ends))
+	asked := 0
+	for j, e := range ends {
+		asks[j] = au.asking(e.def)
+		asked += len(asks[j])
+	}
+	var walk []Role
+	for _, role := range left {
+		r, _ := au.roles.role(role)
+		if len(r.Permissions)*len(ends) > asked {
+			walk = append(walk, role)
+			continue
+		}
+		l := latest(role)
+		for j, e := range ends {
+			if l.Before(e.until) {
+				break
+			}
+			gives, ok := gv.found[e.def.ID][role]
+			if !ok || !keep {
+				gives = au.roles.givesAnyOf(role, r, asks[j])
+				if keep {
+					gv.keep(role, ends[j:j+1], gives)
+				}
+			}
+			if gives {
+				from[role] = e.until
+				break
+			}
+		}
+	}
+	if len(walk) == 0 {
+		return
 	}
 	// Found from what each end asks, so the roles giving nothing asked aren't asked, however many,
 	// nor those none of whose grants ends late enough to be read, nor any role for each end again.
@@ -2284,20 +2586,28 @@ func (au authority) readEnding(ends []ending) {
 	// nothing asked, never found, had each scope a change reached walk every role giving each
 	// permission it asked, and adding a member to a group granted a role on 1,000 clusters took
 	// 10.6 s, where one without it took 1.6 s.
-	slices.SortFunc(left, func(x, y Role) int { return ix.latest[x].Compare(ix.latest[y]) })
-	pending := make(map[Role]bool, len(left))
-	for _, role := range left {
+	for _, role := range walk {
+		gv.add(au.roles, role)
+	}
+	slices.SortFunc(walk, func(x, y Role) int { return latest(x).Compare(latest(y)) })
+	pending := make(map[Role]bool, len(walk))
+	for _, role := range walk {
 		pending[role] = true
 	}
+	looked := map[Permission]bool{}
 	gone := 0
-	for _, e := range ends {
-		for ; gone < len(left) && ix.latest[left[gone]].Before(e.until); gone++ {
-			delete(pending, left[gone])
+	for j, e := range ends {
+		// One let go gives nothing the ends before asked.
+		for ; gone < len(walk) && latest(walk[gone]).Before(e.until); gone++ {
+			if keep && pending[walk[gone]] {
+				gv.keep(walk[gone], ends[:j], false)
+			}
+			delete(pending, walk[gone])
 		}
 		if len(pending) == 0 {
 			break
 		}
-		for p := range au.asking(e.def) {
+		for p := range asks[j] {
 			if looked[p] {
 				continue
 			}
@@ -2326,28 +2636,9 @@ func (au authority) readEnding(ends []ending) {
 	// Those still left were asked about every permission each end asks, and give none.
 	if keep {
 		for role := range pending {
-			if gv.none[asked] == nil {
-				gv.none[asked] = map[Role]bool{}
-			}
-			gv.none[asked][role] = true
+			gv.keep(role, ends, false)
 		}
 	}
-	var at []int
-	for role, until := range from {
-		unread := ix.unread[role]
-		walkingGrants(len(unread))
-		for _, i := range unread {
-			if g := au.held[i]; !g.ends.IsZero() && !g.ends.Before(until) {
-				at = append(at, i)
-			}
-		}
-	}
-	slices.Sort(at)
-	if key != "" {
-		ix.common.ending[key] = at
-	}
-	au.readAt(at)
-	au.readTo(ends)
 }
 
 // readTo keeps that readEnding read for ends.
@@ -2380,8 +2671,8 @@ func endingKey(ends []ending) string {
 type givers struct {
 	of   map[Permission][]Role
 	read map[Role]bool
-	// none are the roles found to give nothing a grant of any of some roles asks, by endsKey.
-	none map[string]map[Role]bool
+	// found are, for each role, whether each role was found to give something a grant of it asks.
+	found map[Role]map[Role]bool
 	// asks are what deciding a grant of each role asks about (asking): a role listing 64 roles of
 	// 1,000 permissions has 64,000 to read, and found for each scope a change to members reached,
 	// adding a member to a group granted it on 1,000 clusters took 3.6 s, where one beside no
@@ -2390,21 +2681,31 @@ type givers struct {
 }
 
 func newGivers() *givers {
-	return &givers{of: map[Permission][]Role{}, read: map[Role]bool{}, none: map[string]map[Role]bool{}, asks: map[Role]map[Permission]bool{}}
+	return &givers{of: map[Permission][]Role{}, read: map[Role]bool{}, found: map[Role]map[Role]bool{}, asks: map[Role]map[Permission]bool{}}
 }
 
-// endsKey is the roles ends grant, which say what deciding them asks about, whatever their ends.
-func endsKey(ends []ending) string {
-	if len(ends) == 1 {
-		return string(ends[0].def.ID)
+// givesNone reports whether role was found to give nothing a grant of each role of ends that its
+// grants, ending last at latest, could be read for asks.
+func (g *givers) givesNone(role Role, ends []ending, latest time.Time) bool {
+	for _, e := range ends {
+		if latest.Before(e.until) {
+			break
+		}
+		if gives, ok := g.found[e.def.ID][role]; !ok || gives {
+			return false
+		}
 	}
-	ids := make([]string, len(ends))
-	for i, e := range ends {
-		ids[i] = string(e.def.ID)
+	return true
+}
+
+// keep keeps whether role gives something a grant of each role of ends asks.
+func (g *givers) keep(role Role, ends []ending, gives bool) {
+	for _, e := range ends {
+		if g.found[e.def.ID] == nil {
+			g.found[e.def.ID] = map[Role]bool{}
+		}
+		g.found[e.def.ID][role] = gives
 	}
-	slices.Sort(ids)
-	// No role id holds a space (roleID).
-	return strings.Join(ids, " ")
 }
 
 // add reads what role, as b defines it, gives, the first time it is asked.
@@ -2465,6 +2766,11 @@ func (au authority) asking(def RoleDefinition) map[Permission]bool {
 func (au authority) kindsLasting(condition string) []lasting {
 	ix := au.indexed()
 	by := maps.Clone(ix.lasting)
+	if ix.own != nil {
+		for k, l := range ix.own.lasting {
+			by[k] = by[k].and(l)
+		}
+	}
 	if under := ix.read[condition]; condition != "" && len(under) > 0 && au.subjects.sameFor(condition, condition) {
 		walkingGrants(len(under))
 		for _, i := range under {
