@@ -1083,10 +1083,11 @@ sequenceDiagram
   each end in turn, looking up the fewer of its permissions and those asked among the others
   (`readFrom`); the others are let go of as the ends pass the latest of their grants, each
   permission is looked up among the roles giving it or those left, where they are fewer, and none
-  is looked up once none is left. Whether a role gives something a grant of each role of the ends
-  asks is kept for every authority of the call, by that role (`givers.found`), and consulted
-  before anything is looked up, as is what deciding a grant of each role asks (`asking`), unless
-  `SetRole` checks a role it defines, which resolves it as it will be. Never found, one role giving
+  is looked up once none is left. A role found to give nothing a grant of an end's role asks is
+  kept so for every authority of the call, by that role (`givers.nothing`), or, found so by the
+  walk, by the ends' roles together (`givers.none`), and consulted before anything is looked up,
+  as is what deciding a grant of each role asks (`asking`), unless `SetRole` checks a role it
+  defines, which resolves it as it will be. Never found, one role giving
   nothing asked had every scope a change to members reached look up every role giving each
   permission it asked: adding a member to a group granted a role listing one of 1,000 permissions
   on 1,000 clusters, by an actor holding conditional grants of 300 roles giving them and one of a

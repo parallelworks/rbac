@@ -2514,10 +2514,9 @@ func (au authority) endingAt(unread []int, at func(int) int, until time.Time) []
 func (au authority) finding(ends []ending, roles iter.Seq[Role], latest func(Role) time.Time, gv *givers, keep bool) map[Role]time.Time {
 	// Each role, with a grant ending at or after the soonest, is asked first whether it gives the
 	// first permission the soonest end's role gives, as a role giving what a change asks mostly
-	// does, unless another authority of the call found whether it gives something that role asks
-	// (givers.found), or that it gives nothing the roles of the ends it could be read for ask:
-	// those that do are read from it, and only the others are found from what each end asks. left
-	// are those left to find.
+	// does, unless another authority of the call found that it gives nothing the roles of the ends
+	// it could be read for ask (givers.nothing, givers.none): those that do are read from it, and
+	// only the others are found from what each end asks. left are those left to find.
 	from := map[Role]time.Time{}
 	first := ends[0].def.Permissions
 	var asked string
@@ -2529,14 +2528,9 @@ func (au authority) finding(ends []ending, roles iter.Seq[Role], latest func(Rol
 		r, known := au.roles.role(role)
 		switch {
 		case !known || latest(role).Before(ends[0].until):
-		case keep && gv.found[ends[0].def.ID][role]:
-			from[role] = ends[0].until
 		case keep && (gv.none[asked][role] || gv.givesNone(role, ends, latest(role))):
 		case len(first) > 0 && au.roles.givesAny(role, r, first[0]):
 			from[role] = ends[0].until
-			if keep {
-				gv.keep(role, ends[:1], true)
-			}
 		default:
 			left = append(left, role)
 		}
@@ -2551,9 +2545,11 @@ func (au authority) finding(ends []ending, roles iter.Seq[Role], latest func(Rol
 // ends asking a permission it gives, of those no later than the latest of its grants. Each is asked
 // about what each end asks, looking up the fewer of its permissions and those asked among the
 // others, where its permissions for each end are no more than those asked; the others are found
-// from the roles giving each permission asked. Whether one gives something an end asks is kept for
-// the end's role (givers.found), as what deciding a grant of a role asks turns on it alone
-// (asking), so another scope of the call granting it asks no more. Kept only for the ends together,
+// from the roles giving each permission asked. One found to give nothing an end asks is kept so for
+// the end's role (givers.nothing), as what deciding a grant of a role asks turns on it alone
+// (asking), so another scope of the call granting it asks no more; one giving something is found
+// again in a lookup or two, and kept, had a group granted a role of its own on each of 200 clusters
+// keep 300 roles for each, 5% of its time. Kept only for the ends together,
 // a role giving nothing asked, where a group was granted other roles on each cluster, had adding a
 // member to it on 1,000 clusters look up every permission asked among the roles giving it for
 // each, 12.1 s, where one granted the same roles on each took 1.3 s; and on 200 clusters, each
@@ -2581,16 +2577,15 @@ func (au authority) readFrom(ends []ending, left []Role, latest func(Role) time.
 			if l.Before(e.until) {
 				break
 			}
-			gives, ok := gv.found[e.def.ID][role]
-			if !ok || !keep {
-				gives = au.roles.givesAnyOf(role, r, ask(j))
-				if keep {
-					gv.keep(role, ends[j:j+1], gives)
-				}
+			if keep && gv.nothing[e.def.ID][role] {
+				continue
 			}
-			if gives {
+			if au.roles.givesAnyOf(role, r, ask(j)) {
 				from[role] = e.until
 				break
+			}
+			if keep {
+				gv.givesNothing(role, e.def.ID)
 			}
 		}
 	}
@@ -2691,10 +2686,10 @@ func endingKey(ends []ending) string {
 type givers struct {
 	of   map[Permission][]Role
 	read map[Role]bool
-	// found are, for each role, whether each role was found to give something a grant of it asks;
-	// and none the roles found to give nothing a grant of any of some roles asks, by endsKey.
-	found map[Role]map[Role]bool
-	none  map[string]map[Role]bool
+	// nothing are, for each role, the roles found to give nothing a grant of it asks; and none those
+	// found to give nothing a grant of any of some roles asks, by endsKey.
+	nothing map[Role]map[Role]bool
+	none    map[string]map[Role]bool
 	// asks are what deciding a grant of each role asks about (asking): a role listing 64 roles of
 	// 1,000 permissions has 64,000 to read, and found for each scope a change to members reached,
 	// adding a member to a group granted it on 1,000 clusters took 3.6 s, where one beside no
@@ -2703,7 +2698,7 @@ type givers struct {
 }
 
 func newGivers() *givers {
-	return &givers{of: map[Permission][]Role{}, read: map[Role]bool{}, found: map[Role]map[Role]bool{}, none: map[string]map[Role]bool{}, asks: map[Role]map[Permission]bool{}}
+	return &givers{of: map[Permission][]Role{}, read: map[Role]bool{}, nothing: map[Role]map[Role]bool{}, none: map[string]map[Role]bool{}, asks: map[Role]map[Permission]bool{}}
 }
 
 // endsKey is the roles ends grant, which say what deciding them asks about, whatever their ends.
@@ -2727,21 +2722,19 @@ func (g *givers) givesNone(role Role, ends []ending, latest time.Time) bool {
 		if latest.Before(e.until) {
 			break
 		}
-		if gives, ok := g.found[e.def.ID][role]; !ok || gives {
+		if !g.nothing[e.def.ID][role] {
 			return false
 		}
 	}
 	return true
 }
 
-// keep keeps whether role gives something a grant of each role of ends asks.
-func (g *givers) keep(role Role, ends []ending, gives bool) {
-	for _, e := range ends {
-		if g.found[e.def.ID] == nil {
-			g.found[e.def.ID] = map[Role]bool{}
-		}
-		g.found[e.def.ID][role] = gives
+// givesNothing keeps that role gives nothing a grant of def asks.
+func (g *givers) givesNothing(role, def Role) {
+	if g.nothing[def] == nil {
+		g.nothing[def] = map[Role]bool{}
 	}
+	g.nothing[def][role] = true
 }
 
 // add reads what role, as b defines it, gives, the first time it is asked.

@@ -84,11 +84,11 @@ if err := authz.Authorize(ctx, subject, "cluster:login", cluster); err != nil {
   1,000 roles of 20 of them took 4.5 s, and adding a member to a group granted a role on 1,000
   clusters 10.1 s, against 0.1 s without them. Nor does a change to members redo, for each scope
   it reaches, what turns only on the actor's grants: what deciding a grant of each role asks is
-  found once for the call, and so is whether each of those grants' roles gives something it asks,
-  whatever other roles a scope grants beside it; where the actor holds the same grants above the
-  scopes, as all on the tenant, it walks them, finds which give each permission, how long they last
-  and which of them to read for an end once for all those scopes, each scope walking only those it
-  holds on itself and reading only the conditions it decides by; and the denies on a scope's path,
+  found once for the call, and so is each of those grants' roles that gives none of it, whatever
+  other roles a scope grants beside it; where the actor holds the same grants above the scopes, as
+  all on the tenant, it walks them, finds which give each permission, how long they last and which
+  of them to read for an end once for all those scopes, each scope walking only those it holds on
+  itself and reading only the conditions it decides by; and the denies on a scope's path,
   and those exempting the actor until a time, are indexed by what they list where that is less than
   what the actor's roles give. Redoing them for each, adding a member to a group granted a role on
   1,000 clusters took 9.9 s by an actor holding conditional grants, ending after, of 300 roles
