@@ -1190,14 +1190,13 @@ sequenceDiagram
   unconditional ones of them last; and which grants `readEnding` reads for each list of ends, as
   though none were read, by role, so each reads of them those it hasn't (`readAt`). Those a scope
   holds on itself are indexed apart for it (`heldIndex.own`), where other scopes of the call share
-  the rest, and found together with the shared ones, in the order of its grants, as asked:
-  `readEnding` finds again only the roles of its own unread grants, whether each kind of them gives
-  a permission is kept for the call (`heldCommon.gives`). What each has read, and what it found of
-  that, stays its own. Indexed for each, adding a member to a group granted a role on 5,000
-  clusters, by an actor holding conditional grants of 300 roles on the tenant ending after, walked
-  them for each, twice, 5.9 s, against 0.4 s without them; and keyed by all of an authority's
-  grants, one of the actor's own on each cluster had them all indexed for each, 4.7 s, against
-  1.4 s without it. How long the grants giving a permission on a type last,
+  the rest but hold others on themselves, and found together with the shared ones, in the order of
+  its grants, as asked: `readEnding` finds again only the roles of its own unread grants. What each
+  has read, and what it found of that, stays its own. Indexed for each, adding a member to a group
+  granted a role on 5,000 clusters, by an actor holding conditional grants of 300 roles on the
+  tenant ending after, walked them for each, twice, 5.9 s, against 0.4 s without them; and keyed by
+  all of an authority's grants, one of the actor's own on each cluster had them all indexed for
+  each, 4.7 s, against 1.4 s without it. How long the grants giving a permission on a type last,
   and give the power to change grants there, is found once for each read of conditions, the
   unconditional ones together, and of the power the others by condition (`givenFor`, `powersFor`),
   so `heldFor` and `under` under another condition look it up rather than walk the grants giving it

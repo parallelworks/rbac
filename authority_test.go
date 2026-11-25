@@ -9309,6 +9309,76 @@ func TestAChangeToMembersAsksEachRoleWhatEachScopesRoleAsksWhereItGivesFewer(t *
 	}
 }
 
+// Nor does a change granting many roles find what deciding each asks before it needs to: one
+// granting 200 roles, each listing 64 of 1,000 permissions, by an actor holding a conditional grant
+// of a role giving one of what the first asks, found what all of them asked to find that, and took
+// six times as long.
+func TestAChangeFindsWhatEachRoleItGrantsAsksOnlyAsItNeedsIt(t *testing.T) {
+	const n, l, p = 40, 8, 100
+	big := rbac.RoleDefinition{ID: "cluster.big", ResourceTypes: []string{"cluster"}, Permissions: []rbac.Permission{view, login}}
+	for i := range p {
+		big.Permissions = append(big.Permissions, rbac.Permission(fmt.Sprintf("cluster:p%03d", i)))
+	}
+	h := setup(t, func(c *rbac.Config) { c.Catalog = append(slices.Clone(c.Catalog), big) })
+	ctx := t.Context()
+	root := rbac.TenantRoot("t1")
+	h.seed(t, grant(root, big.ID, rbac.User, "manager"), grant(root, "cluster.admin", rbac.User, "manager"))
+	manager := h.as(t, "manager")
+	h.as(t, "dan")
+	for _, q := range []struct {
+		sql  string
+		args []any
+	}{
+		{
+			`INSERT INTO rbac_roles (tenant, id, permissions, resource_types)
+			SELECT 't1', 'custom.l' || i, $2, '{cluster}' FROM generate_series(1, $1::int) AS i`,
+			[]any{l, big.Permissions},
+		},
+		// Each listing them all, its first permission one the actor's conditional grant's role
+		// doesn't give.
+		{
+			`INSERT INTO rbac_roles (tenant, id, permissions, resource_types, privileged, grantable_roles)
+			SELECT 't1', 'custom.r' || j, '{cluster:view,cluster:grant}', '{cluster}', true, ARRAY(SELECT 'custom.l' || i FROM generate_series(1, $1::int) AS i)
+			FROM generate_series(1, $2::int) AS j`,
+			[]any{l, n},
+		},
+		{`INSERT INTO rbac_roles (tenant, id, permissions, resource_types) VALUES ('t1', 'custom.x', '{cluster:p001}', '{cluster}')`, nil},
+	} {
+		if _, err := h.pool.Exec(ctx, q.sql, q.args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	entries := 0
+	rbac.SetReadingEntries(t, func(k int) { entries += k })
+	granting := func() int {
+		t.Helper()
+		var bs []rbac.Binding
+		for j := 1; j <= n; j++ {
+			bs = append(bs, rbac.Binding{Role: rbac.Role(fmt.Sprint("custom.r", j)), Principal: identity("dan"), Condition: rbac.Condition{Expression: "request.attributes.k == 1"}, ExpiresAt: h.now.Add(2 * time.Hour)})
+		}
+		entries = 0
+		if err := h.authz.Apply(ctx, manager, cluster, rbac.Change{Grant: bs}); err != nil {
+			t.Fatal(err)
+		}
+		read := entries
+		if err := h.authz.Apply(ctx, manager, cluster, rbac.Change{Revoke: bs}); err != nil {
+			t.Fatal(err)
+		}
+		return read
+	}
+	without := granting()
+	if _, err := h.pool.Exec(ctx, `INSERT INTO rbac_grants (tenant, scope_type, scope_id, principal_kind, principal_id, role, condition, expires_at)
+		VALUES ('t1', 'tenant', 't1', 'user', 'manager', 'custom.x', 'request.attributes.n == 1', $1)`, h.now.Add(3*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	with := granting()
+	t.Logf("read %d entries granting %d roles, and %d beside a conditional grant of a role giving what the first asks", without, n, with)
+	if with-without >= n*l*p/4 {
+		t.Errorf("granting %d roles, each listing %d roles of %d permissions, read %d entries of roles and what the constraints answered, and %d beside a conditional grant of a role giving what the first asks, ending after",
+			n, l, p, without, with)
+	}
+}
+
 // Nor does a deny binding the actor have it read, for each scope a change reaches, every permission
 // of each role it holds, to index the deny by them: one listing a permission none of them gives,
 // on the tenant, had adding a member to a group granted a role on 200 clusters, by a manager
