@@ -1873,18 +1873,26 @@ func (a *Authorizer) authoritiesIn(ctx context.Context, q DB, actor Subject, ten
 	common := map[string]*heldCommon{}
 	// Where many scopes hold the same grants above them, they share what of the index is found of
 	// those, each finding its own on the scope itself apart (heldCommon).
-	baseAt, ownAt, bases := make([][]int, len(on)), make([][]int, len(on)), make([]string, len(on))
+	baseAt, ownAt, full, bases := make([][]int, len(on)), make([][]int, len(on)), make([]string, len(on)), make([]string, len(on))
 	sharing := map[string]int{}
 	for i := range on {
-		var above []int
+		full[i] = positionsKey(heldAt[i])
+		bases[i] = full[i]
 		for j, k := range heldAt[i] {
 			if held[k].scope == paths[i][0] {
 				ownAt[i] = append(ownAt[i], j)
-			} else {
-				above, baseAt[i] = append(above, k), append(baseAt[i], j)
 			}
 		}
-		bases[i] = positionsKey(above)
+		if n := len(heldAt[i]) - len(ownAt[i]); len(ownAt[i]) > 0 && n > 0 {
+			above := make([]int, 0, n)
+			baseAt[i] = make([]int, 0, n)
+			for j, k := range heldAt[i] {
+				if held[k].scope != paths[i][0] {
+					above, baseAt[i] = append(above, k), append(baseAt[i], j)
+				}
+			}
+			bases[i] = positionsKey(above)
+		}
 		sharing[bases[i]]++
 	}
 	for i, r := range on {
@@ -1898,7 +1906,7 @@ func (a *Authorizer) authoritiesIn(ctx context.Context, q DB, actor Subject, ten
 		}
 		aus[i] = a.authorityOf(ctx, q, actor, r, heldOn, deniedOn[i], exemptOn[i], b, excluded)
 		aus[i].values, aus[i].subjects = values, parsed
-		k := positionsKey(heldAt[i])
+		k := full[i]
 		ck := k
 		if len(ownAt[i]) > 0 && len(baseAt[i]) > 0 && sharing[bases[i]] > 1 {
 			ck = bases[i]
