@@ -1079,18 +1079,25 @@ sequenceDiagram
   actor holding conditional grants of 300 roles of 1,000 permissions, ending after what it granted,
   read 601 million entries granting 1,000 roles of 20 of them, 4.5 s, and adding a member to a group
   granted a role on 1,000 clusters asked each role for each, 10.1 s, against 0.1 s without them.
-  The roles left to find are let go of as the ends pass the latest of their grants, each
+  A role left to find whose permissions, for each end, are no more than those asked is asked about
+  each end in turn, looking up the fewer of its permissions and those asked among the others
+  (`readFrom`); the others are let go of as the ends pass the latest of their grants, each
   permission is looked up among the roles giving it or those left, where they are fewer, and none
-  is looked up once none is left. One left after every permission is looked up gives nothing a
-  grant of the ends' roles asks, and is kept as such for every authority of the call
-  (`givers.none`), as is what deciding a grant of each role asks (`asking`), unless `SetRole`
-  checks a role it defines, which resolves it as it will be. Never found, one such role had every
-  scope a change to members reached look up every role giving each permission it asked: adding a
-  member to a group granted a role listing one of 1,000 permissions on 1,000 clusters, by an actor
-  holding conditional grants of 300 roles giving them and one of a role giving none, all ending
-  after, took 9.9 s, against 1.5 s without that one; and finding for each scope what a role
-  listing 64 roles of 1,000 permissions asks, 3.6 s, against 0.2 s. A read that fails leaves the
-  grants it was for met by nothing, and the change, or `Grantable`, returns its error.
+  is looked up once none is left. Whether a role gives something a grant of each role of the ends
+  asks is kept for every authority of the call, by that role (`givers.found`), and consulted
+  before anything is looked up, as is what deciding a grant of each role asks (`asking`), unless
+  `SetRole` checks a role it defines, which resolves it as it will be. Never found, one role giving
+  nothing asked had every scope a change to members reached look up every role giving each
+  permission it asked: adding a member to a group granted a role listing one of 1,000 permissions
+  on 1,000 clusters, by an actor holding conditional grants of 300 roles giving them and one of a
+  role giving none, all ending after, took 9.9 s, against 1.5 s without that one; and finding for
+  each scope what a role listing 64 roles of 1,000 permissions asks, 3.6 s, against 0.2 s. Kept
+  only for the ends' roles together, 300 such roles, each giving one permission, had a group
+  granted other roles of 10 on each of 1,000 clusters look up every permission for each, 12.1 s,
+  where one granted the same roles on each took 1.3 s; and looked up among the roles giving each
+  permission, where each of 200 clusters granted a role of its own, 2.8 s, against 0.6 s. A read
+  that fails leaves the grants it was for met by nothing, and the change, or `Grantable`, returns
+  its error.
 - **Freezes.** A constraint removing `<type>:grant` from the actor on a scope, as a host freezes
   changes under a container, or a deny on its path doing so, stops `Apply` changing grants there,
   revoking them too.
@@ -1175,16 +1182,22 @@ sequenceDiagram
   unconditional grants of each kind last. So a decision under another condition walks only the
   grants whose condition is the same (`kindsLasting`) and the unread ones of roles giving what it
   can ask (`readEnding`), once for each role decided rather than for each grant, and whether a
-  condition is kept (`kept`) is a lookup. Authorities of a call holding the same grants, as on
-  every scope a change to members reaches where the actor holds them all on the tenant, share what
-  of the index turns on the grants alone (`heldCommon`): their kinds, how long the unconditional
-  ones last, the conditional ones by role and when each role's last ends, as first found, before
-  any condition is read, and the grants giving each permission on a type; and which grants
-  `readEnding` reads for each list of ends, as though none were read, so each reads of them those
-  it hasn't (`readAt`). What each has read, and what it found of that, stays its own. Indexed for
-  each, adding a member to a group granted a role on 5,000 clusters, by an actor holding
-  conditional grants of 300 roles on the tenant ending after, walked them for each, twice, 5.9 s,
-  against 0.4 s without them. How long the grants giving a permission on a type last,
+  condition is kept (`kept`) is a lookup. Authorities of a call holding the same grants above their
+  scopes, as on every scope a change to members reaches where the actor holds them on the tenant,
+  share what of the index turns on those grants alone (`heldCommon`): their kinds, how long the
+  unconditional ones last, the conditional ones by role and when each role's last ends, as first
+  found, before any condition is read, the grants giving each permission on a type and how long the
+  unconditional ones of them last; and which grants `readEnding` reads for each list of ends, as
+  though none were read, by role, so each reads of them those it hasn't (`readAt`). Those a scope
+  holds on itself are indexed apart for it (`heldIndex.own`), where other scopes of the call share
+  the rest, and found together with the shared ones, in the order of its grants, as asked:
+  `readEnding` finds again only the roles of its own unread grants, whether each kind of them gives
+  a permission is kept for the call (`heldCommon.gives`). What each has read, and what it found of
+  that, stays its own. Indexed for each, adding a member to a group granted a role on 5,000
+  clusters, by an actor holding conditional grants of 300 roles on the tenant ending after, walked
+  them for each, twice, 5.9 s, against 0.4 s without them; and keyed by all of an authority's
+  grants, one of the actor's own on each cluster had them all indexed for each, 4.7 s, against
+  1.4 s without it. How long the grants giving a permission on a type last,
   and give the power to change grants there, is found once for each read of conditions, the
   unconditional ones together, and of the power the others by condition (`givenFor`, `powersFor`),
   so `heldFor` and `under` under another condition look it up rather than walk the grants giving it
@@ -2183,7 +2196,7 @@ refuses a row of more than 1 MiB as jsonb all the same.
 | `MaxID` | 512 bytes | A tenant's, scope's or principal's id. |
 | `MaxBindings` | 1,000 | Bindings in one `Apply`, and the grants, memberships, groups or members one `Import`, `DeleteGrants`, `SetMemberships`, `ImportGroups`, `DeleteGroups`, `ImportMembers`, `ChangeMembers` or `DeleteMembers` takes, and the grants and eligibilities the members one `ChangeMembers` adds gain, each member's counted apart, by its principal, as `ValidateGrant` is asked about each, but no more than one place alone gains, whatever its group and those it is in hold. The host's own `ImportMembers` is asked about each with no such bound. |
 | `MaxGrantsPerRole` | 20 | Grants in force of one role to one principal on one scope, differing by source, expiry or condition. Those from each source the host owns count apart. |
-| `MaxDenies`, `MaxDenyEntries` | 100, 256 | Denies on a scope, and the principals, exemptions or permissions one names. A check, a list and a change's read of its actor's authority look each principal and exemption a deny names up in objects of the keys their subject is bound and exempted by, built once for the statement, so a deny costs them about its own length however many groups the subject is in; a check of a permission passes over a deny of another before looking any up, but on the tenant where it decides label values too, which every deny binding its subject there decides. `Permissions`, a check deciding label values and a change's read of its actor's authority read each such deny's permissions once however many permissions they decide, each entry looked up among those the grants give, or for fewer than four compared with each (`listedDenies`); a change, which doesn't know what it will hand on, compares the first three it asks about, and one its actor holds none of (`askingDenies`). So each permission is decided by the denies listing it alone: compared with each permission's, `Permissions` of 300 beside 400 denies of 256 other permissions took 300 ms, and takes 12, and granting a role of 300 beside 368 such denies binding the actor took 350 ms, and takes 36. `Holders` of a labeled resource indexes once the keys that the denies on the tenant of a label value or a power to release name and exempt, and looks each holder's own keys up in them, so such a deny costs the list its length once however many holders it binds, and one of any other permission is matched to none: compared with each holder's keys, 100 denies of another permission, each naming 256 of 4,000 holders, took a second and a half. |
+| `MaxDenies`, `MaxDenyEntries` | 100, 256 | Denies on a scope, and the principals, exemptions or permissions one names. A check, a list and a change's read of its actor's authority look each principal and exemption a deny names up in objects of the keys their subject is bound and exempted by, built once for the statement, so a deny costs them about its own length however many groups the subject is in; a check of a permission passes over a deny of another before looking any up, but on the tenant where it decides label values too, which every deny binding its subject there decides. `Permissions`, a check deciding label values and a change's read of its actor's authority read each such deny's permissions once however many permissions they decide, each entry looked up among those the grants give, or for fewer than four compared with each (`listedDenies`); a change, which doesn't know what it will hand on, compares the first three it asks about, and one its actor holds none of (`askingDenies`), and where the denies on its path list fewer entries than the roles of its actor's grants give, indexes them by what they list instead (`listOwn`): indexed by what each of 100 roles of 1,000 permissions gave, one deny binding a manager had adding a member to a group granted a role on 200 clusters read all of them for each, twice, 15.3 s, against 0.2 s without it. So each permission is decided by the denies listing it alone: compared with each permission's, `Permissions` of 300 beside 400 denies of 256 other permissions took 300 ms, and takes 12, and granting a role of 300 beside 368 such denies binding the actor took 350 ms, and takes 36. `Holders` of a labeled resource indexes once the keys that the denies on the tenant of a label value or a power to release name and exempt, and looks each holder's own keys up in them, so such a deny costs the list its length once however many holders it binds, and one of any other permission is matched to none: compared with each holder's keys, 100 denies of another permission, each naming 256 of 4,000 holders, took a second and a half. |
 | `MaxCustomRoles`, `MaxRoleEntries`, `MaxGrantableRoles` | 300, 1,000, 64 | Custom roles in a tenant, the permissions one gives and the types it is for, and roles one lists in `GrantableRoles`. A read needing every role of a tenant reads at most these, and every other read those it names, with those they list, each once however many list it: a change's walk of those listed reads each role's list and row by its key once, so a tenant's 300 roles each listing 64 others cost it 600 lookups and 300 reads of their permissions, not a read of a role's permissions for each of the 19,200 listings. |
 | `MaxApprovers`, `MaxActivation` | 16, 366 days | An eligibility's approvers, and its longest activation. |
 | `MaxGroupDepth` | 8 | How deeply groups nest. |
