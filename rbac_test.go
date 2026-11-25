@@ -14865,6 +14865,57 @@ func TestAChangeReadsEachDenysListOnceForWhatItHandsOn(t *testing.T) {
 	}
 }
 
+// Nor does it index the denies by every permission they list where the actor's grants give fewer:
+// indexed so, an actor holding a role of 300 permissions granting it beside 368 denies, each of 256
+// of its own, allocated twice what it did and took twice as long.
+func TestAChangeIndexesTheDeniesByWhatItsGrantsGiveWhereTheyGiveFewer(t *testing.T) {
+	var held []rbac.Permission
+	for i := range 300 {
+		held = append(held, rbac.Permission(fmt.Sprintf("cluster:p%03d", i)))
+	}
+	h := setup(t, func(c *rbac.Config) {
+		c.Catalog = append(slices.Clone(c.Catalog), rbac.RoleDefinition{ID: "many", Permissions: held, ResourceTypes: []string{"cluster"}})
+	})
+	ctx := t.Context()
+	other := rbac.Resource{Tenant: "t1", Type: "cluster", ID: "c2", Ancestors: cluster.Ancestors}
+	h.seed(t, grant(cluster.Scope(), "many", rbac.User, "m"), grant(cluster.Scope(), "cluster.admin", rbac.User, "m"),
+		grant(other.Scope(), "many", rbac.User, "m"), grant(other.Scope(), "cluster.admin", rbac.User, "m"))
+	m := h.as(t, "m")
+	to := h.as(t, "to").Principal
+	// As many denies of as many entries on each cluster, binding everyone of permissions no one holds:
+	// on one, each its own, and on the other, the same.
+	for i := range rbac.MaxDenies {
+		var own, same []rbac.Permission
+		for j := range rbac.MaxDenyEntries {
+			own = append(own, rbac.Permission(fmt.Sprintf("cluster:o%d_%d", i, j)))
+			same = append(same, rbac.Permission(fmt.Sprintf("cluster:o%d", j)))
+		}
+		for _, d := range []struct {
+			on    rbac.Resource
+			perms []rbac.Permission
+		}{{cluster, own}, {other, same}} {
+			if _, err := h.pool.Exec(ctx, `INSERT INTO rbac_denies (tenant, scope_type, scope_id, id, principals, permissions)
+				VALUES ('t1', $1, $2, $3, '{public:}', $4::text[])`, d.on.Type, d.on.ID, fmt.Sprint("o", i), d.perms); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	allocs := func(on rbac.Resource) float64 {
+		t.Helper()
+		return testing.AllocsPerRun(3, func() {
+			if err := h.authz.Apply(ctx, m, on, rbac.Change{Grant: []rbac.Binding{{Role: "many", Principal: to}}}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	own, same := allocs(cluster), allocs(other)
+	t.Logf("granting a role allocated %.0f times beside denies of their own permissions, and %.0f beside denies of the same", own, same)
+	if more := own - same; more > rbac.MaxDenies*rbac.MaxDenyEntries/4 {
+		t.Errorf("granting a role of %d permissions allocated %.0f times more beside %d denies of %d permissions of their own than beside as many of the same",
+			len(held), more, rbac.MaxDenies, rbac.MaxDenyEntries)
+	}
+}
+
 func TestEachPermissionIsDecidedOnItsOwnBudgets(t *testing.T) {
 	h, guardian := guarded(t)
 	ctx := t.Context()

@@ -9109,6 +9109,133 @@ func TestAChangeToMembersWalksTheActorsGrantsOnceWhateverScopesItReaches(t *test
 	}
 }
 
+// Nor does a deny binding the actor have it read, for each scope a change reaches, every permission
+// of each role it holds, to index the deny by them: one listing a permission none of them gives,
+// on the tenant, had adding a member to a group granted a role on 200 clusters, by a manager
+// holding 100 roles of 1,000 permissions, read all of them for each, twice, 15.3 s, where one
+// without the deny took 0.2 s.
+func TestAChangeToMembersReadsTheActorsRolesOnceWhateverScopesItReachesBesideADeny(t *testing.T) {
+	const r, p, s = 20, 100, 50
+	five := rbac.RoleDefinition{ID: "cluster.five", Permissions: []rbac.Permission{view, login}, ResourceTypes: []string{"cluster"}}
+	catalog := []rbac.RoleDefinition{five}
+	for i := range r {
+		wide := rbac.RoleDefinition{ID: rbac.Role(fmt.Sprint("cluster.wide", i)), ResourceTypes: []string{"cluster"}}
+		for j := range p {
+			wide.Permissions = append(wide.Permissions, rbac.Permission(fmt.Sprintf("cluster:p%d_%d", i, j)))
+		}
+		catalog = append(catalog, wide)
+	}
+	// Enough permissions that deciding them indexes the denies (listDenies).
+	catalog[0].Permissions = append(catalog[0].Permissions, catalog[1].Permissions[:3]...)
+	// Binding it by name, or as one of the tenant's members.
+	for _, binding := range []string{"user:mgr", "members:t1"} {
+		t.Run(binding, func(t *testing.T) {
+			h := grouped(t, func(c *rbac.Config) { c.Catalog = append(slices.Clone(c.Catalog), catalog...) })
+			ctx := t.Context()
+			mgr := h.as(t, "mgr")
+			h.join(t, "dan", "bob")
+			h.groups(t, "one", "many")
+			root := rbac.TenantRoot("t1")
+			gs := []rbac.Grant{grant(root, "group.members", rbac.User, "mgr"), grant(root, "cluster.admin", rbac.User, "mgr")}
+			for _, role := range catalog[1:] {
+				gs = append(gs, grant(root, role.ID, rbac.User, "mgr"))
+			}
+			for i := range s + 1 {
+				g := grant(rbac.Scope{Type: "cluster", ID: fmt.Sprint("c", i)}, five.ID, rbac.Group, "many")
+				if i == 0 {
+					g.Principal.ID = "one"
+				}
+				gs = append(gs, g)
+			}
+			h.seed(t, gs...)
+			if _, err := h.pool.Exec(ctx, `INSERT INTO rbac_denies (tenant, scope_type, scope_id, id, principals, permissions)
+			VALUES ('t1', 'tenant', 't1', 'd', $1, '{cluster:zz}')`, []string{binding}); err != nil {
+				t.Fatal(err)
+			}
+			entries := 0
+			rbac.SetReadingEntries(t, func(k int) { entries += k })
+			adding := func(group, id string) int {
+				t.Helper()
+				entries = 0
+				if err := h.authz.ChangeMembers(ctx, mgr, "t1", []rbac.Member{{Group: group, Principal: identity(id)}}, nil); err != nil {
+					t.Fatal(err)
+				}
+				return entries
+			}
+			one, many := adding("one", "dan"), adding("many", "bob")
+			t.Logf("read %d entries adding a member to a group granted a role on one cluster, and %d to one granted it on %d", one, many, s)
+			if many-one >= s*r*p {
+				t.Errorf("adding a member to a group granted a role on one cluster read %d entries of roles and what the constraints answered, and %d to one granted it on %d, by an actor holding %d roles of %d permissions beside a deny binding %s",
+					one, many, s, r, p, binding)
+			}
+		})
+	}
+}
+
+// Nor does SetRole, widening a role granted on many scopes, each with a deny binding the actor: it
+// read every permission of each role the actor held for each scope, and widening one granted on
+// 200 clusters, by an admin holding 100 roles of 1,000 permissions, took 15.9 s, where one without
+// the denies took 0.2 s.
+func TestSetRoleReadsTheActorsRolesOnceWhateverScopesItsGrantsAreOnBesideDenies(t *testing.T) {
+	const r, p, s = 20, 100, 50
+	var catalog []rbac.RoleDefinition
+	for i := range r {
+		wide := rbac.RoleDefinition{ID: rbac.Role(fmt.Sprint("cluster.wide", i)), ResourceTypes: []string{"cluster"}}
+		for j := range p {
+			wide.Permissions = append(wide.Permissions, rbac.Permission(fmt.Sprintf("cluster:p%d_%d", i, j)))
+		}
+		catalog = append(catalog, wide)
+	}
+	h := setup(t, func(c *rbac.Config) { c.Catalog = append(slices.Clone(c.Catalog), catalog...) })
+	ctx := t.Context()
+	admin := roleAdmin(t, h)
+	root := rbac.TenantRoot("t1")
+	var gs []rbac.Grant
+	for _, role := range catalog {
+		gs = append(gs, grant(root, role.ID, rbac.User, "admin"))
+	}
+	h.seed(t, gs...)
+	x := rbac.RoleDefinition{ID: "custom.x", Name: "x", Permissions: []rbac.Permission{view, login, "cluster:p0_1", "cluster:p0_2"}, ResourceTypes: []string{"cluster"}}
+	if err := h.authz.SetRole(ctx, admin, "t1", x); err != nil {
+		t.Fatal(err)
+	}
+	// Granted on one cluster, then on s more, each with a deny binding the admin of what none of
+	// its roles gives.
+	on := func(from, to int) {
+		t.Helper()
+		for _, q := range []string{
+			`INSERT INTO rbac_grants (tenant, scope_type, scope_id, principal_kind, principal_id, role)
+			SELECT 't1', 'cluster', 'k' || i, 'user', 'dan', 'custom.x' FROM generate_series($1::int, $2) AS i`,
+			`INSERT INTO rbac_denies (tenant, scope_type, scope_id, id, principals, permissions)
+			SELECT 't1', 'cluster', 'k' || i, 'd', '{user:admin}', '{cluster:zz}' FROM generate_series($1::int, $2) AS i`,
+		} {
+			if _, err := h.pool.Exec(ctx, q, from, to); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	entries := 0
+	rbac.SetReadingEntries(t, func(k int) { entries += k })
+	widening := func(p rbac.Permission) int {
+		t.Helper()
+		x.Permissions = append(x.Permissions, p)
+		entries = 0
+		if err := h.authz.SetRole(ctx, admin, "t1", x); err != nil {
+			t.Fatal(err)
+		}
+		return entries
+	}
+	on(0, 0)
+	one := widening("cluster:p0_3")
+	on(1, s)
+	many := widening("cluster:p0_4")
+	t.Logf("read %d entries widening a role granted on one cluster, and %d granted on %d more", one, many, s)
+	if many-one >= s*r*p {
+		t.Errorf("widening a role granted on one cluster read %d entries of roles and what the constraints answered, and %d granted on %d more, each with a deny binding the actor, by one holding %d roles of %d permissions",
+			one, many, s, r, p)
+	}
+}
+
 // A change reads each condition it decides by once, before its transaction, not again under its
 // locks: a grant's condition never changes, as changing it stores a new grant. An actor whose power
 // to change grants is 2,000 conditional grants decides by all of them, and read them again in the

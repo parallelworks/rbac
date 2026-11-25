@@ -1861,7 +1861,20 @@ func (a *Authorizer) authorityOf(ctx context.Context, q DB, actor Subject, on Re
 		}
 		return gives
 	}
-	denials := &askingDenies{ds: ds, asked: giving}
+	// Whether finding them reads n entries or more, told without reading them.
+	reads := func(n int) bool {
+		seen := map[Role]bool{}
+		for _, h := range held {
+			if def, ok := b.role(h.Role); ok && !seen[h.Role] {
+				seen[h.Role] = true
+				if n -= len(def.Permissions); n <= 0 {
+					return true
+				}
+			}
+		}
+		return n <= 0
+	}
+	denials := &askingDenies{ds: ds, asked: giving, reads: reads}
 	deny := func(vars func() map[string]any) func(Permission) bool {
 		denied := map[Permission]bool{}
 		return func(p Permission) bool {
@@ -1898,7 +1911,7 @@ func (a *Authorizer) authorityOf(ctx context.Context, q DB, actor Subject, on Re
 		for i, e := range ex {
 			exempting[i] = e.denial
 		}
-		exemptions := &askingDenies{ds: exempting, asked: giving}
+		exemptions := &askingDenies{ds: exempting, asked: giving, reads: reads}
 		ends := map[Permission]time.Time{}
 		exemptUntil = func(p Permission) time.Time {
 			if until, ok := ends[p]; ok {
