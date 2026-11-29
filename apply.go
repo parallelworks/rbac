@@ -1166,7 +1166,7 @@ type heldCommon struct {
 	latest  map[Role]time.Time
 	giving  map[permissionOn][]int
 	given   map[permissionOn]lasting
-	ending  map[string]*endingRead
+	ending  map[string][]int
 	apart   bool
 }
 
@@ -1205,7 +1205,7 @@ func (au authority) indexed() *heldIndex {
 			var own heldIndex
 			own.build(ix.atAll(au.held, ix.baseAt, len(au.held)-len(ix.ownAt)))
 			c.kinds, c.lasting, c.unread, c.unreadN, c.latest = own.kinds, own.lasting, own.unread, own.unreadN, own.latest
-			c.giving, c.given, c.ending = own.giving, map[permissionOn]lasting{}, map[string]*endingRead{}
+			c.giving, c.given, c.ending = own.giving, map[permissionOn]lasting{}, map[string][]int{}
 			// Grants are read without their conditions; any read already are this one's alone.
 			c.apart = len(own.read) > 0
 		}
@@ -2413,35 +2413,31 @@ func (au authority) readEnding(ends []ending) {
 		m, ok := ix.common.ending[key]
 		if !ok {
 			from := au.finding(ends, maps.Keys(ix.unread), func(role Role) time.Time { return ix.latest[role] }, gv, keep)
-			m = &endingRead{of: map[Role][]int{}}
 			for role, until := range from {
 				unread := ix.unread[role]
 				walkingGrants(len(unread))
 				for _, i := range unread {
 					if g := au.held[ix.atBase1(i)]; !g.ends.IsZero() && !g.ends.Before(until) {
-						m.of[role], m.at = append(m.of[role], i), append(m.at, i)
+						m = append(m, i)
 					}
 				}
 			}
-			slices.Sort(m.at)
+			slices.Sort(m)
 			ix.common.ending[key] = m
 		}
-		at := ix.atBase(m.at)
+		at := ix.atBase(m)
 		if own != nil && len(own.unread) > 0 {
-			drop := map[int]bool{}
 			at = nil
 			from := au.finding(ends, maps.Keys(own.unread), latest, gv, keep)
 			for role := range own.unread {
-				for _, i := range m.of[role] {
-					drop[i] = true
-				}
 				if until, ok := from[role]; ok {
 					at = append(at, au.endingAt(ix.unread[role], ix.atBase1, until)...)
 					at = append(at, au.endingAt(own.unread[role], func(i int) int { return ix.ownAt[i] }, until)...)
 				}
 			}
-			for _, i := range m.at {
-				if !drop[i] {
+			// Of those found for the shared grants, those of roles found again here are let go of.
+			for _, i := range m {
+				if _, again := own.unread[au.held[ix.atBase1(i)].Role]; !again {
 					at = append(at, ix.atBase1(i))
 				}
 			}
@@ -2485,14 +2481,6 @@ func (au authority) readEnding(ends []ending) {
 	slices.Sort(at)
 	au.readAt(at)
 	au.readTo(ends)
-}
-
-// endingRead is what readEnding found of the grants authorities holding the same grants share,
-// for a list of ends: the positions in theirs of those to read, as though none were read, and of
-// those, each role's.
-type endingRead struct {
-	at []int
-	of map[Role][]int
 }
 
 // endingAt is where in held, of the grants at positions unread, at where in held each is, are those

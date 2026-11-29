@@ -9244,6 +9244,73 @@ func TestAChangeToMembersAsksEachRoleOnceWhateverRolesItReachesOnEachScope(t *te
 	}
 }
 
+// What it finds to read of the grants the scopes share, for the roles granted on each, it keeps as
+// one list, not one for each of the actor's roles: kept by role too, for a scope holding unread
+// grants of its own to let go of those it finds again, adding a member to a group granted other
+// roles of 10 on each of 1,000 clusters, by an actor holding conditional grants of 300 roles giving
+// what they ask, kept 300 lists for each and took 0.96 s, where it takes 0.82.
+func TestAChangeToMembersKeepsWhatItReadsOfTheSharedGrantsForEachScopesRolesAsOneList(t *testing.T) {
+	const l, few, many, s = 6, 10, 200, 50
+	const cond = `resource.id != "z"`
+	var listers, givers []rbac.RoleDefinition
+	for i := range l {
+		listers = append(listers, rbac.RoleDefinition{ID: rbac.Role(fmt.Sprint("cluster.lister", i)), Permissions: []rbac.Permission{grantC}, ResourceTypes: []string{"cluster"}, GrantableRoles: []rbac.Role{"cluster.login"}})
+	}
+	for i := range many {
+		givers = append(givers, rbac.RoleDefinition{ID: rbac.Role(fmt.Sprint("cluster.giver", i)), Permissions: []rbac.Permission{grantC}, ResourceTypes: []string{"cluster"}})
+	}
+	h := grouped(t, func(c *rbac.Config) { c.Catalog = append(append(slices.Clone(c.Catalog), listers...), givers...) })
+	ctx := t.Context()
+	h.join(t, "dan")
+	h.groups(t, "same", "other")
+	root := rbac.TenantRoot("t1")
+	var gs []rbac.Grant
+	for id, n := range map[string]int{"few": few, "many": many} {
+		gs = append(gs, grant(root, "group.members", rbac.User, id), grant(root, "cluster.admin", rbac.User, id))
+		for _, role := range givers[:n] {
+			g := grant(root, role.ID, rbac.User, id)
+			g.Condition = rbac.Condition{Expression: cond}
+			g.ExpiresAt = h.now.Add(3 * time.Hour)
+			gs = append(gs, g)
+		}
+	}
+	// On each cluster, "same" holds the first two listers, and "other" those of the bits of its
+	// number, so no two hold the same.
+	for i := range s {
+		for j, role := range listers {
+			for group, bits := range map[string]int{"same": 3, "other": i + 2} {
+				if bits&(1<<j) == 0 {
+					continue
+				}
+				g := grant(rbac.Scope{Type: "cluster", ID: fmt.Sprint("c", i)}, role.ID, rbac.Group, group)
+				g.Condition = rbac.Condition{Expression: cond}
+				g.ExpiresAt = h.now.Add(time.Hour)
+				gs = append(gs, g)
+			}
+		}
+	}
+	h.seed(t, gs...)
+	allocs := func(id, group string) float64 {
+		t.Helper()
+		actor := h.as(t, id)
+		return testing.AllocsPerRun(2, func() {
+			if err := h.authz.ChangeMembers(ctx, actor, "t1", []rbac.Member{{Group: group, Principal: identity("dan")}}, nil); err != nil {
+				t.Fatal(err)
+			}
+			if err := h.authz.ChangeMembers(ctx, actor, "t1", nil, []rbac.Member{{Group: group, Principal: identity("dan")}}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	sameFew, sameMany, otherFew, otherMany := allocs("few", "same"), allocs("many", "same"), allocs("few", "other"), allocs("many", "other")
+	t.Logf("adding and removing a member allocated %.0f and %.0f times by actors holding %d and %d roles, granted the same roles on each cluster, and %.0f and %.0f, granted others",
+		sameFew, sameMany, few, many, otherFew, otherMany)
+	if more := (otherMany - otherFew) - (sameMany - sameFew); more >= s*(many-few)/2 {
+		t.Errorf("adding and removing a member of a group granted other roles on each of %d clusters allocated %.0f times more for %d more roles of the actor's than of one granted the same on each",
+			s, more, many-few)
+	}
+}
+
 // Nor does it look up each permission asked among the roles giving it, for each scope it reaches
 // where the roles granted there are each its own, while a role of the actor's grants giving
 // nothing asked is left to find: each role is asked about what is asked where it gives fewer.
