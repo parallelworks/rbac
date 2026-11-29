@@ -1324,7 +1324,9 @@ func (au authority) givingAt(p Permission, resourceType string) []int {
 	ix, k := au.indexed(), permissionOn{p, resourceType}
 	at, ok := ix.giving[k]
 	if !ok {
-		if ix.own == nil {
+		if ix.own != nil {
+			at = au.givingSplit(ix, k)
+		} else {
 			for _, of := range ix.kinds {
 				if gives(au.roles, au.held[of[0]], p, resourceType) {
 					at = append(at, of...)
@@ -1332,21 +1334,24 @@ func (au authority) givingAt(p Permission, resourceType string) []int {
 			}
 			// In the order held is, as cheapestFirst keeps the order of those it can't tell apart.
 			slices.Sort(at)
-		} else {
-			// Those above the scope as every authority holding them found them, and its own.
-			c := ix.common
-			base, found := c.giving[k]
-			if !found {
-				base = au.kindsGiving(c.kinds, ix.baseAt, k)
-				c.giving[k] = base
-			}
-			own := au.kindsGiving(ix.own.kinds, ix.ownAt, k)
-			ix.own.giving[k] = own
-			at = mergeSorted(ix.atBase(base), ix.atOwn(own))
 		}
 		ix.giving[k] = at
 	}
 	return at
+}
+
+// givingSplit is givingAt of an index split into the grants above the scope, as every authority
+// holding them found them, and its own: apart, so givingAt where nothing splits loops as before.
+func (au authority) givingSplit(ix *heldIndex, k permissionOn) []int {
+	c := ix.common
+	base, found := c.giving[k]
+	if !found {
+		base = au.kindsGiving(c.kinds, ix.baseAt, k)
+		c.giving[k] = base
+	}
+	own := au.kindsGiving(ix.own.kinds, ix.ownAt, k)
+	ix.own.giving[k] = own
+	return mergeSorted(ix.atBase(base), ix.atOwn(own))
 }
 
 // kindsGiving is the positions of kinds whose kind gives k, in order, of grants at those positions
@@ -1399,20 +1404,7 @@ func (au authority) givenFor(p Permission, resourceType string) givenLasting {
 	gl := givenLasting{reads: au.reads.count(), at: at}
 	walk := at
 	if ix.own != nil {
-		// Those above the scope as every authority holding them found them, and its own.
-		c := ix.common
-		always, ok := c.given[k]
-		if !ok {
-			base := c.giving[k]
-			walkingGrants(len(base))
-			for _, i := range base {
-				if g := au.held[ix.atBase1(i)]; !g.conditional {
-					always = always.with(g)
-				}
-			}
-			c.given[k] = always
-		}
-		gl.always, walk = always, ix.atOwn(ix.own.giving[k])
+		gl.always, walk = au.givenSplit(ix, k)
 	}
 	walkingGrants(len(walk))
 	for _, i := range walk {
@@ -1422,6 +1414,25 @@ func (au authority) givenFor(p Permission, resourceType string) givenLasting {
 	}
 	ix.given[k] = gl
 	return gl
+}
+
+// givenSplit is, of an index split as givingSplit's, how long the grants above the scope giving k
+// unconditionally last, as every authority holding them found it, and where in held its own giving
+// k are, left to walk.
+func (au authority) givenSplit(ix *heldIndex, k permissionOn) (lasting, []int) {
+	c := ix.common
+	always, ok := c.given[k]
+	if !ok {
+		base := c.giving[k]
+		walkingGrants(len(base))
+		for _, i := range base {
+			if g := au.held[ix.atBase1(i)]; !g.conditional {
+				always = always.with(g)
+			}
+		}
+		c.given[k] = always
+	}
+	return always, ix.atOwn(ix.own.giving[k])
 }
 
 // under is how long those of the conditional grants gl is of that give what they give under
