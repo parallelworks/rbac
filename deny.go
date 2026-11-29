@@ -90,9 +90,11 @@ var readingDenies = func(n int) {}
 type listedDenies struct {
 	ds []denial
 	// listed is, for each permission asked about, the positions of the denies listing it, and wild,
-	// for each of their types, of those listing its wildcard, each in the order of ds.
+	// for each of their types, of those listing its wildcard, each in the order of ds; or where whole,
+	// for each the denies list (listOwn), so one not listed is listed by none.
 	listed map[Permission][]int
 	wild   map[string][]int
+	whole  bool
 }
 
 // listedFrom is how many permissions a decision asks about from which it indexes the denies.
@@ -110,26 +112,45 @@ func listDenies(ds []denial, asked map[Permission]bool) listedDenies {
 			l.listed[p], l.wild[t] = nil, nil
 		}
 	}
-	// A list written around the package can hold one twice.
-	add := func(at []int, i int) []int {
-		if len(at) > 0 && at[len(at)-1] == i {
-			return at
-		}
-		return append(at, i)
-	}
 	for i, d := range ds {
 		readingDenies(len(d.permissions))
 		for _, p := range d.permissions {
 			if t, verb := p.parts(); verb == "*" {
 				if at, ok := l.wild[t]; ok {
-					l.wild[t] = add(at, i)
+					l.wild[t] = addOnce(at, i)
 				}
 			} else if at, ok := l.listed[p]; ok {
-				l.listed[p] = add(at, i)
+				l.listed[p] = addOnce(at, i)
 			}
 		}
 	}
 	return l
+}
+
+// listOwn is ds indexed by every permission they list, for a decision whose permissions would take
+// longer to find than the denies' lists to read (askingDenies).
+func listOwn(ds []denial) listedDenies {
+	l := listedDenies{ds: ds, listed: map[Permission][]int{}, wild: map[string][]int{}, whole: true}
+	for i, d := range ds {
+		readingDenies(len(d.permissions))
+		for _, p := range d.permissions {
+			if t, verb := p.parts(); verb == "*" {
+				l.wild[t] = addOnce(l.wild[t], i)
+			} else {
+				l.listed[p] = addOnce(l.listed[p], i)
+			}
+		}
+	}
+	return l
+}
+
+// addOnce adds i to at, the positions of the denies listing something, unless it ends with it: a
+// list written around the package can hold one twice.
+func addOnce(at []int, i int) []int {
+	if len(at) > 0 && at[len(at)-1] == i {
+		return at
+	}
+	return append(at, i)
 }
 
 // listing is the positions in ds of the denies listing p or the wildcard covering it, in their
@@ -141,7 +162,7 @@ func (l listedDenies) listing(p Permission) iter.Seq[int] {
 			return
 		}
 		at, indexed := l.listed[p]
-		if !indexed {
+		if !indexed && !l.whole {
 			perm, wildcard, _ := matchable(p)
 			for i, d := range l.ds {
 				if lists(d.permissions, perm, wildcard) && !yield(i) {
@@ -187,10 +208,16 @@ func (l listedDenies) of(p Permission) (unconditional bool, conditional []denial
 // permissions asked gives (listDenies), what the actor's grants give, so each of those is decided by
 // the denies listing it alone, and one of any other, which the actor can't hand on, is compared
 // with each. Compared with every deny's list for each, granting a role of 300 permissions beside
-// 368 denies of 256 entries binding the actor took 350 ms, and takes 36.
+// 368 denies of 256 entries binding the actor took 350 ms, and takes 36. Where finding what its
+// grants give reads more entries than the denies list (reads), they are indexed by their own lists
+// instead (listOwn): by a manager holding 100 roles of 1,000 permissions, one deny binding it, of a
+// permission none gave, had adding a member to a group granted a role on 200 clusters read every
+// one of them for each, twice, 15.3 s, where one without the deny took 0.2 s.
 type askingDenies struct {
-	ds     []denial
-	asked  func() map[Permission]bool
+	ds    []denial
+	asked func() map[Permission]bool
+	// reads reports whether finding asked reads n entries or more.
+	reads  func(n int) bool
 	n      int
 	listed *listedDenies
 }
@@ -201,7 +228,16 @@ func (a *askingDenies) next() listedDenies {
 		if a.n++; a.n < listedFrom || len(a.ds) == 0 {
 			return listedDenies{ds: a.ds}
 		}
-		l := listDenies(a.ds, a.asked())
+		entries := 0
+		for _, d := range a.ds {
+			entries += len(d.permissions)
+		}
+		var l listedDenies
+		if a.reads == nil || a.reads(entries) {
+			l = listOwn(a.ds)
+		} else {
+			l = listDenies(a.ds, a.asked())
+		}
 		a.listed = &l
 	}
 	return *a.listed

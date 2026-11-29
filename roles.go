@@ -90,6 +90,27 @@ func (b book) givesAny(id Role, def RoleDefinition, p Permission) bool {
 	return s.permissions[p]
 }
 
+// givesAnyOf reports whether role id, defined as def, gives any of asked on any type, looking up the
+// fewer of its permissions and those asked among the others.
+func (b book) givesAnyOf(id Role, def RoleDefinition, asked map[Permission]bool) bool {
+	if len(def.Permissions) <= len(asked) {
+		for i, p := range def.Permissions {
+			if asked[p] {
+				readingEntries(i + 1)
+				return true
+			}
+		}
+		readingEntries(len(def.Permissions))
+		return false
+	}
+	for p := range asked {
+		if b.givesAny(id, def, p) {
+			return true
+		}
+	}
+	return false
+}
+
 // set is the sets of role id, defined as def, where b has them or keeps them.
 func (b book) set(id Role, def RoleDefinition) (roleSet, bool) {
 	s, ok := b.sets[id]
