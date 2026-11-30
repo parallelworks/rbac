@@ -247,6 +247,81 @@ func TestAsOfLeavesTheHostsTransactionAsItWas(t *testing.T) {
 	}
 }
 
+// Under WithTx, AsOf's read leaving a query's rows open on the host's transaction as it panics or
+// fails, or a constraint a check of the read asks leaving them open on AsOf's savepoint, has
+// PostgreSQL's connection refuse the savepoint's rollback: AsOf returned the read's error alone, or
+// on a panic nothing, and left the host's transaction reading the past by AsOf's settings, where a
+// check allowed what a grant deleted since gave. It says the host's transaction must be rolled
+// back (ErrRollback), panicking with it where the read panicked.
+func TestAsOfWhoseReadLeavesRowsOpenOnTheHostsTransactionSaysToRollItBack(t *testing.T) {
+	failed := errors.New("read failed")
+	for _, mode := range []string{"panics", "fails", "a constraint"} {
+		t.Run(mode, func(t *testing.T) {
+			var rows pgx.Rows
+			open := func(ctx context.Context, q rbac.DB) error {
+				var err error
+				if rows, err = q.Query(ctx, `SELECT generate_series(1, 100000)`); err != nil {
+					return err
+				}
+				rows.Next()
+				return nil
+			}
+			asking := false
+			h := setup(t, func(c *rbac.Config) {
+				c.Constraints = []rbac.Constraint{{Name: "open", Deny: func(ctx context.Context, q rbac.DB, _ rbac.ConstraintInput) (bool, error) {
+					if !asking || rows != nil {
+						return false, nil
+					}
+					return false, open(ctx, q)
+				}}}
+			})
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+			u := h.as(t, "u")
+			h.seed(t, grant(cluster.Scope(), "cluster.login", rbac.User, "u"))
+			at := dbNow(t, h)
+			if _, err := h.pool.Exec(ctx, `DELETE FROM rbac_grants WHERE principal_id = 'u'`); err != nil {
+				t.Fatal(err)
+			}
+			tx, err := h.pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+			func() {
+				defer func() {
+					if r := recover(); r != nil {
+						err, _ = r.(error)
+						if !errors.Is(err, failed) {
+							t.Errorf("AsOf panicked with %v", r)
+						}
+					}
+				}()
+				err = h.authz.WithTx(tx).AsOf(ctx, "t1", at, func(b *rbac.Authorizer) error {
+					switch mode {
+					case "a constraint":
+						asking = true
+						return b.Authorize(ctx, u, login, cluster)
+					case "fails":
+						return cmp.Or(open(ctx, tx), failed)
+					}
+					if err := open(ctx, tx); err != nil {
+						return err
+					}
+					panic(failed)
+				})
+			}()
+			if rows == nil {
+				t.Fatal("no rows were left open")
+			}
+			rows.Close()
+			if !errors.Is(err, rbac.ErrRollback) || mode != "a constraint" && !errors.Is(err, failed) {
+				t.Errorf("AsOf with rows left open: %v", err)
+			}
+		})
+	}
+}
+
 // Planned for their arguments over history's views, statements as of a time cost past
 // jit_above_cost though they read little, and compiling one takes far longer than running it: a
 // read as of a time runs without JIT, and leaves the host its own setting, on its own transaction

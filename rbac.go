@@ -793,6 +793,14 @@ var (
 	// removing a member of a group with access on it or deleting a role granted on it, reads it as
 	// unlabeled. Any other error fails the change.
 	ErrNotFound = errors.New("rbac: not found")
+	// ErrRollback is matched by a call on a host's transaction, under WithTx or on a DB whose Begin
+	// gives a savepoint of one, whose savepoint couldn't be rolled back or released, as where a hook,
+	// or AsOf's read, left a query's rows open on that transaction, beside which PostgreSQL's
+	// connection runs nothing else: what the call wrote or set there, a change its hook vetoed or
+	// AsOf's reading of the past too, stays in the host's transaction, so roll it back, whatever
+	// else the error matches, and close what the hook opened first. A panic through such a call is
+	// panicked again as an error joining the panic's value and one matching it.
+	ErrRollback = errors.New("rbac: the call's savepoint stands in the host's transaction, which must be rolled back")
 )
 
 // conflicted makes PostgreSQL's refusals for a race match ErrConflict, keeping the error: a
@@ -1715,15 +1723,13 @@ func plannedQuery(ctx context.Context, q DB, settings []setting, sql string, arg
 		}
 		rows, err := plannedQuery(ctx, tx, settings, sql, args...)
 		if err != nil {
-			_ = finish(ctx, tx.Rollback)
-			return nil, err
+			return nil, rollingBack(ctx, tx, err)
 		}
 		return &plannedRows{Rows: rows, end: func(err error) error {
 			if err != nil {
-				_ = finish(ctx, tx.Rollback)
-				return err
+				return rollingBack(ctx, tx, err)
 			}
-			return finish(ctx, tx.Commit)
+			return ended(tx, finish(ctx, tx.Commit))
 		}}, nil
 	}
 	br := batcher.SendBatch(ctx, settingBatch(settings, stmt(nil, sql, args...)))

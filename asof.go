@@ -122,11 +122,20 @@ func (a *Authorizer) AsOf(ctx context.Context, tenant string, at time.Time, read
 		return err
 	}
 	// Once ctx is done, a rollback on it isn't sent: a savepoint of the host's left standing keeps
-	// its settings in its transaction, which then reads the past, and can't write.
+	// its settings in its transaction, which then reads the past, and can't write. One that can't
+	// roll back, as beside rows read left open on the host's transaction, it says stands
+	// (stands), and so where read panicked.
 	var stood standIns
+	returned := false
 	defer func() {
-		if rerr := finish(ctx, tx.Rollback); rerr != nil {
-			err = errors.Join(err, rerr)
+		rerr := finish(ctx, tx.Rollback)
+		if left := stands(tx, rerr); left != nil && !returned {
+			if r := recover(); r != nil {
+				panic(panicked(r, left))
+			}
+		}
+		if rerr != nil {
+			err = errors.Join(err, ended(tx, rerr))
 		} else if err == nil && !host && stood.views != "" {
 			err = finish(ctx, func(c context.Context) error { return a.stoodBy(c, stood) })
 		}
@@ -134,9 +143,11 @@ func (a *Authorizer) AsOf(ctx context.Context, tenant string, at time.Time, read
 	// Its reads of history's views run outside a batch (readIndexed); rolled back, the transaction
 	// or savepoint puts the session's client_encoding back.
 	if _, err = inUTF8(ctx, tx); err != nil {
+		returned = true
 		return err
 	}
 	stood, err = a.readAsOf(ctx, tx, tenant, at, read, host)
+	returned = true
 	return err
 }
 
