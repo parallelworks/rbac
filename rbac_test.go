@@ -14916,6 +14916,67 @@ func TestAChangeIndexesTheDeniesByWhatItsGrantsGiveWhereTheyGiveFewer(t *testing
 	}
 }
 
+// A change keeps what walking the roles giving what it asks found to give nothing of each role it
+// grants only where the walk looked up at least as many roles as that keeps: kept whatever it cost,
+// an Apply granting 1,000 roles, beside 300 roles of the actor's giving nothing asked, its walk
+// looking up next to nothing, kept 300,000 and took a fifth longer.
+func TestAChangeKeepsWhatItsWalkFoundOnlyWhereTheWalkCostMore(t *testing.T) {
+	const e, o = 200, 20
+	const cond = `resource.id != "z"`
+	all := rbac.RoleDefinition{ID: "cluster.all", ResourceTypes: []string{"cluster"}}
+	catalog := []rbac.RoleDefinition{}
+	for i := range e {
+		p := rbac.Permission(fmt.Sprintf("cluster:e%03d", i))
+		all.Permissions = append(all.Permissions, p)
+		catalog = append(catalog, rbac.RoleDefinition{ID: rbac.Role(fmt.Sprintf("cluster.e%03d", i)), Permissions: []rbac.Permission{p}, ResourceTypes: []string{"cluster"}})
+	}
+	// Each of more permissions than a grant of any of those asks, so walked, none asked.
+	for i := range o {
+		catalog = append(catalog, rbac.RoleDefinition{ID: rbac.Role(fmt.Sprint("cluster.odd", i)), Permissions: []rbac.Permission{
+			rbac.Permission(fmt.Sprintf("cluster:odd%d_0", i)), rbac.Permission(fmt.Sprintf("cluster:odd%d_1", i)),
+		}, ResourceTypes: []string{"cluster"}})
+	}
+	h := setup(t, func(c *rbac.Config) { c.Catalog = append(append(slices.Clone(c.Catalog), all), catalog...) })
+	ctx := t.Context()
+	var gs []rbac.Grant
+	for _, id := range []string{"plain", "odd"} {
+		gs = append(gs, grant(cluster.Scope(), "cluster.all", rbac.User, id), grant(cluster.Scope(), "cluster.admin", rbac.User, id))
+	}
+	for _, role := range catalog[e:] {
+		g := grant(cluster.Scope(), role.ID, rbac.User, "odd")
+		g.Condition = rbac.Condition{Expression: cond}
+		g.ExpiresAt = h.now.Add(3 * time.Hour)
+		gs = append(gs, g)
+	}
+	h.seed(t, gs...)
+	to := h.as(t, "to").Principal
+	var bs []rbac.Binding
+	for _, role := range catalog[:e] {
+		bs = append(bs, rbac.Binding{Role: role.ID, Principal: to, Condition: rbac.Condition{Expression: cond}, ExpiresAt: h.now.Add(2 * time.Hour)})
+	}
+	allocs := func(id string, bs []rbac.Binding) float64 {
+		t.Helper()
+		actor := h.as(t, id)
+		return testing.AllocsPerRun(3, func() {
+			if err := h.authz.Apply(ctx, actor, cluster, rbac.Change{Grant: bs}); err != nil {
+				t.Fatal(err)
+			}
+			if err := h.authz.Apply(ctx, actor, cluster, rbac.Change{Revoke: bs}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	// What the walk itself allocates for each role granted, as finding what it asks, is the same
+	// whatever it keeps: told apart by granting half as many.
+	half := allocs("odd", bs[:e/2]) - allocs("plain", bs[:e/2])
+	whole := allocs("odd", bs) - allocs("plain", bs)
+	t.Logf("granting and revoking %d and %d roles allocated %.0f and %.0f times more beside %d roles giving nothing asked", e/2, e, half, whole, o)
+	if each := (whole - half) / (e / 2); each >= o {
+		t.Errorf("granting and revoking each role allocated %.1f times more beside %d conditional roles of the actor's giving nothing asked, its walk looking up none",
+			each, o)
+	}
+}
+
 func TestEachPermissionIsDecidedOnItsOwnBudgets(t *testing.T) {
 	h, guardian := guarded(t)
 	ctx := t.Context()

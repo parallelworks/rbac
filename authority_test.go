@@ -9393,6 +9393,98 @@ func TestAChangeToMembersKeepsWhatItReadsOfTheSharedGrantsForEachScopesRolesAsOn
 	}
 }
 
+// Nor where those roles hold more permissions than are asked, which it walks, finding from what each
+// permission asked the roles giving it, rather than asking each role: what it found of those giving
+// nothing asked is kept for each granted role too. Kept only for the roles granted together, adding
+// a member to a group granted, on each of 1,000 clusters, other roles of 10, each listing a role of
+// 999 permissions, by an actor holding conditional grants of 300 roles giving those and 2 more, and
+// of 300 roles of 1,001 permissions giving nothing asked, took 13.7 s, where one granted the same
+// roles on each took 1.3 s.
+func TestAChangeToMembersWalksEachLargeRoleOnceWhateverRolesItReachesOnEachScope(t *testing.T) {
+	const l, a, g, o, s = 6, 50, 20, 20, 50
+	const cond = `resource.id != "z"`
+	asked := rbac.RoleDefinition{ID: "cluster.asked", ResourceTypes: []string{"cluster"}}
+	for i := range a {
+		asked.Permissions = append(asked.Permissions, rbac.Permission(fmt.Sprintf("cluster:a%03d", i)))
+	}
+	catalog := []rbac.RoleDefinition{asked}
+	for i := range l {
+		catalog = append(catalog, rbac.RoleDefinition{ID: rbac.Role(fmt.Sprint("cluster.lister", i)), Permissions: []rbac.Permission{grantC}, ResourceTypes: []string{"cluster"}, GrantableRoles: []rbac.Role{asked.ID}})
+	}
+	// Each of more permissions than a grant of a lister asks: those giving them, and those giving
+	// nothing asked.
+	for i := range g {
+		catalog = append(catalog, rbac.RoleDefinition{ID: rbac.Role(fmt.Sprint("cluster.giving", i)), Permissions: append(slices.Clone(asked.Permissions), rbac.Permission(fmt.Sprintf("cluster:g%d_0", i)), rbac.Permission(fmt.Sprintf("cluster:g%d_1", i))), ResourceTypes: []string{"cluster"}})
+	}
+	for i := range o {
+		odd := rbac.RoleDefinition{ID: rbac.Role(fmt.Sprint("cluster.odd", i)), ResourceTypes: []string{"cluster"}}
+		for j := range a + 2 {
+			odd.Permissions = append(odd.Permissions, rbac.Permission(fmt.Sprintf("cluster:odd%d_%d", i, j)))
+		}
+		catalog = append(catalog, odd)
+	}
+	h := grouped(t, func(c *rbac.Config) { c.Catalog = append(slices.Clone(c.Catalog), catalog...) })
+	ctx := t.Context()
+	h.join(t, "dan", "bob")
+	h.groups(t, "one", "many")
+	root := rbac.TenantRoot("t1")
+	// "plain" holds the roles giving what is asked, and "odd" those giving nothing asked too.
+	var gs []rbac.Grant
+	for _, id := range []string{"plain", "odd"} {
+		gs = append(gs, grant(root, "group.members", rbac.User, id), grant(root, "cluster.admin", rbac.User, id))
+		for _, role := range catalog[1+l:] {
+			odd := strings.HasPrefix(string(role.ID), "cluster.odd")
+			if odd && id == "plain" {
+				continue
+			}
+			gr := grant(root, role.ID, rbac.User, id)
+			gr.Condition = rbac.Condition{Expression: cond}
+			if odd {
+				gr.Condition = rbac.Condition{Expression: `resource.id != "odd"`}
+			}
+			gr.ExpiresAt = h.now.Add(3 * time.Hour)
+			gs = append(gs, gr)
+		}
+	}
+	// "one" holds the first lister on c0, and "many", on each of s clusters more, those of the bits
+	// of its number, so few clusters hold the same.
+	for i := range s + 1 {
+		for j := range l {
+			if i == 0 && j > 0 || i > 0 && (i+1)&(1<<j) == 0 {
+				continue
+			}
+			gr := grant(rbac.Scope{Type: "cluster", ID: fmt.Sprint("c", i)}, catalog[1+j].ID, rbac.Group, "many")
+			if i == 0 {
+				gr.Principal.ID = "one"
+			}
+			gr.Condition = rbac.Condition{Expression: cond}
+			gr.ExpiresAt = h.now.Add(time.Hour)
+			gs = append(gs, gr)
+		}
+	}
+	h.seed(t, gs...)
+	entries := 0
+	rbac.SetReadingEntries(t, func(k int) { entries += k })
+	adding := func(actor, group, id string) int {
+		t.Helper()
+		entries = 0
+		if err := h.authz.ChangeMembers(ctx, h.as(t, actor), "t1", []rbac.Member{{Group: group, Principal: identity(id)}}, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.authz.ChangeMembers(ctx, h.as(t, actor), "t1", nil, []rbac.Member{{Group: group, Principal: identity(id)}}); err != nil {
+			t.Fatal(err)
+		}
+		return entries
+	}
+	plainOne, plainMany, oddOne, oddMany := adding("plain", "one", "dan"), adding("plain", "many", "bob"), adding("odd", "one", "dan"), adding("odd", "many", "bob")
+	t.Logf("adding and removing a member read %d and %d entries by an actor holding roles giving what is asked, on one cluster and %d, and %d and %d by one holding %d more giving nothing asked",
+		plainOne, plainMany, s, oddOne, oddMany, o)
+	if more := (oddMany - oddOne) - (plainMany - plainOne); more >= s*a*o/4 {
+		t.Errorf("adding and removing a member of a group granted other roles of %d on each of %d clusters read %d entries more by an actor holding %d more roles of %d permissions giving nothing asked",
+			l, s, more, o, a+2)
+	}
+}
+
 // Nor does it look up each permission asked among the roles giving it, for each scope it reaches
 // where the roles granted there are each its own, while a role of the actor's grants giving
 // nothing asked is left to find: each role is asked about what is asked where it gives fewer.

@@ -2640,7 +2640,7 @@ func (au authority) readFrom(ends []ending, left []Role, latest func(Role) time.
 		pending[role] = true
 	}
 	looked := map[Permission]bool{}
-	gone := 0
+	gone, spent, kept := 0, 0, 0
 	for j, e := range ends {
 		for ; gone < len(walk) && latest(walk[gone]).Before(e.until); gone++ {
 			delete(pending, walk[gone])
@@ -2655,6 +2655,7 @@ func (au authority) readFrom(ends []ending, left []Role, latest func(Role) time.
 			looked[p] = true
 			if of := gv.of[p]; len(of) <= len(pending) {
 				readingEntries(len(of))
+				spent += len(of)
 				for _, role := range of {
 					if pending[role] {
 						from[role] = e.until
@@ -2662,6 +2663,7 @@ func (au authority) readFrom(ends []ending, left []Role, latest func(Role) time.
 					}
 				}
 			} else {
+				spent += len(pending)
 				for role := range pending {
 					if r, _ := au.roles.role(role); au.roles.givesAny(role, r, p) {
 						from[role] = e.until
@@ -2672,6 +2674,21 @@ func (au authority) readFrom(ends []ending, left []Role, latest func(Role) time.
 			if len(pending) == 0 {
 				break
 			}
+		}
+		// Those still left were asked about every permission e asks, here or for a sooner end, and
+		// give none: kept for e's role, as the direct path keeps them, so another scope granting it
+		// beside other roles walks them no more, where the walk looked up at least as many roles as
+		// that keeps. Kept only for the ends together, where a group was granted other roles on each
+		// of 1,000 clusters, roles of more permissions than asked, 300 giving what was asked and 300
+		// giving nothing asked, had each walk every asked permission's 300 roles, 13.7 s, where one
+		// granted the same roles on each took 1.3 s; kept whatever the walk cost, an Apply granting
+		// 1,000 roles beside 300 roles giving nothing asked, its walk looking up next to nothing,
+		// kept 300,000 and took a fifth longer.
+		if keep && len(pending) > 0 && spent >= kept+len(pending) {
+			for role := range pending {
+				gv.givesNothing(role, e.def.ID)
+			}
+			kept += len(pending)
 		}
 	}
 	// Those still left were asked about every permission each end asks, and give none: kept for
