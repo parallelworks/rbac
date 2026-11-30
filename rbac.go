@@ -1086,11 +1086,13 @@ type Config struct {
 	// reach, the tenant and its groups among them: New refuses them without it, as invalid.
 	Labels []LabelDimension
 	// OnChange runs in the transaction of every change but DeleteExpired, whose grants already
-	// gave nothing, once the change is written; an error rolls the change back. History records
-	// what it writes as the host's, not as the change's. It is told what the change wrote, not
-	// given copies as a hook is (ConstraintInput): the times its event holds are as PostgreSQL
-	// returns them, in the zone the connection reads them in, as Grants returns them, none in a
-	// zone the host passed. A delete's event holds every row it removes, in memory at once: for a
+	// gave nothing, once the change is written; an error rolls the change back. It must close every
+	// query's rows it opens on tx before it returns: beside rows open, the change's savepoint of a
+	// host's transaction (WithTx) can't roll back, or be released, and stands with the change in
+	// it, which the call then says as ErrRollback. History records what it writes as the host's,
+	// not as the change's. It is told what the change wrote, not given copies as a hook is
+	// (ConstraintInput): the times its event holds are as PostgreSQL returns them, in the zone the
+	// connection reads them in, as Grants returns them, none in a zone the host passed. A delete's event holds every row it removes, in memory at once: for a
 	// tenant of millions of rows, remove them a part at a time first, its resources' grants with
 	// DeleteScopes, a batch of scopes at a time, and its identities' memberships, places in groups
 	// and grants on the tenant with DeletePrincipal.
@@ -1378,6 +1380,12 @@ func vocabulary(declared []Permission, given map[Permission]bool, roleTypes map[
 // on tx at its isolation: at READ COMMITTED each reads a snapshot of its own, so a change committing
 // between them can mix two states, as can AsOf's read, in a savepoint of tx, of a time not yet final
 // (AsOf).
+//
+// A call that can't roll back or release its savepoint of tx, as where a hook or AsOf's read left a
+// query's rows open on it, beside which the connection runs nothing else, leaves tx holding what it
+// wrote and set there: it says so as ErrRollback, and every call on tx refuses it so until it rolls
+// back, as one that reads AsOf's settings left standing would read the past as the present. Close
+// what a hook opens, and roll tx back on ErrRollback.
 //
 // The Authorizer it returns runs every call on tx, one connection, so it is for one goroutine at a
 // time, as tx is: calls on it from several at once aren't supported, and pgx may fail, race or

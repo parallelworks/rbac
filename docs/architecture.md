@@ -1519,6 +1519,22 @@ flowchart TB
   the two, and the call runs on the host's transaction, as under `WithTx`; setting the one level
   alone, a savepoint of a transaction at it passed for a transaction of its own, and `Migrate`
   bounded its waits there and left them so in the host's transaction.
+- **A savepoint that can't end.** Beside a query's rows left open, as by a hook returning early or
+  panicking, or `AsOf`'s read, the connection runs nothing else, so pgx refuses the release or
+  rollback of a savepoint the call began; it marks the savepoint ended all the same, so nothing can
+  end it later. A transaction of the call's own whose end fails, pgx closes the connection of, and
+  the server rolls back; but a savepoint of the host's stands with all the call did there, and the
+  call ignored that: a change `OnChange` vetoed committed with the host's transaction, and `AsOf`
+  left its settings, so checks on that transaction read every table as of its time and allowed what
+  a grant deleted since gave. Every end of a savepoint, a change's (`savepoint`), a read's on a DB
+  sending no batch (`plannedQuery`, `plannedSteps`), `AsOf`'s and the one `repeatableRead` rolls
+  back, reads the connection once it fails (`stands`): still open, and in a transaction, it stands,
+  and the call's error, or the error a panic through it panics with again, matches `ErrRollback`,
+  which tells the host to roll back. As a host may yet go on in that transaction, the statement
+  setting planner settings that every read and change sends first (`settingBatch`) reads `rbac.as_of`
+  too, in the same round trip, and every call but one on the transaction `AsOf`'s read runs in
+  (`asOfTx`) refuses one where it is set (`settingsSet`), costing nothing measurable: 2,000
+  `Authorize` under `WithTx` took 547 to 588 µs each with it, and 562 to 588 µs without.
 - **Rows in one order.** Under its advisory locks, a change holds the rows it may wait for in one
   order of tables, each table's in its own order: eligibilities (by scope, principal and id), denies
   (by scope and id), memberships, places in groups (by group, principal and source), and grants (by
