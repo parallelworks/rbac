@@ -9180,6 +9180,88 @@ func TestAChangeToMembersWalksTheActorsGrantsOnceBesideAGrantOfItsOwnOnEachScope
 	}
 }
 
+// Nor where it holds a grant on each scope's container instead, a workspace holding the cluster:
+// those every scope holds are walked once, and each scope's, on it or on a container, apart.
+// Indexed for each, adding a member to a group granted a role on 5,000 clusters, each in a
+// workspace of its own, by an actor holding conditional grants of 300 roles on the tenant, ending
+// after, and a grant on each workspace, took 8.7 s, against 2.8 s with every cluster in one.
+func TestAChangeToMembersWalksTheActorsGrantsOnceBesideAGrantOnEachScopesContainer(t *testing.T) {
+	const r, s = 100, 50
+	const cond = `resource.id != "z"`
+	var catalog []rbac.RoleDefinition
+	for i := range r {
+		catalog = append(catalog, rbac.RoleDefinition{ID: rbac.Role(fmt.Sprint("cluster.giving", i)), Permissions: []rbac.Permission{rbac.Permission(fmt.Sprintf("cluster:p%03d", i)), login}, ResourceTypes: []string{"cluster"}})
+	}
+	h := grouped(t, func(c *rbac.Config) {
+		c.Catalog = append(slices.Clone(c.Catalog), catalog...)
+		resourceOf := c.ResourceOf
+		// Cluster ci is in workspace wi.
+		c.ResourceOf = func(ctx context.Context, tenant string, sc rbac.Scope) (rbac.Resource, error) {
+			if sc.Type == "cluster" {
+				return rbac.Resource{Tenant: tenant, Type: sc.Type, ID: sc.ID, Ancestors: []rbac.Scope{{Type: "workspace", ID: "w" + strings.TrimPrefix(sc.ID, "c")}}}, nil
+			}
+			return resourceOf(ctx, tenant, sc)
+		}
+	})
+	ctx := t.Context()
+	mgr := h.as(t, "mgr")
+	h.join(t, "dan", "bob")
+	h.groups(t, "one", "many")
+	root := rbac.TenantRoot("t1")
+	power := grant(root, "cluster.admin", rbac.User, "mgr")
+	power.Condition = rbac.Condition{Expression: cond}
+	h.seed(t, grant(root, "group.members", rbac.User, "mgr"), power)
+	for _, q := range []struct {
+		sql  string
+		args []any
+	}{
+		{
+			`INSERT INTO rbac_grants (tenant, scope_type, scope_id, principal_kind, principal_id, role, condition, expires_at)
+			SELECT 't1', 'tenant', 't1', 'user', 'mgr', 'cluster.giving' || i, 'resource.id != "x' || i || '"', $2 FROM generate_series(0, $1::int - 1) AS i`,
+			[]any{r, h.now.Add(3 * time.Hour)},
+		},
+		{
+			`INSERT INTO rbac_grants (tenant, scope_type, scope_id, principal_kind, principal_id, role, condition, expires_at)
+			SELECT 't1', 'cluster', 'c' || i, 'group', CASE WHEN i = 0 THEN 'one' ELSE 'many' END, 'cluster.login', $2, $3 FROM generate_series(0, $1::int) AS i`,
+			[]any{s, cond, h.now.Add(time.Hour)},
+		},
+		// The actor's on each cluster's workspace: one unconditional, as a workspace's owner holds,
+		// and one ending after.
+		{
+			`INSERT INTO rbac_grants (tenant, scope_type, scope_id, principal_kind, principal_id, role)
+			SELECT 't1', 'workspace', 'w' || i, 'user', 'mgr', 'workspace.admin' FROM generate_series(0, $1::int) AS i`,
+			[]any{s},
+		},
+		{
+			`INSERT INTO rbac_grants (tenant, scope_type, scope_id, principal_kind, principal_id, role, condition, expires_at)
+			SELECT 't1', 'workspace', 'w' || i, 'user', 'mgr', 'cluster.giving0', 'resource.id != "y"', $2 FROM generate_series(0, $1::int) AS i`,
+			[]any{s, h.now.Add(2 * time.Hour)},
+		},
+	} {
+		if _, err := h.pool.Exec(ctx, q.sql, q.args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	walked, entries := 0, 0
+	rbac.SetWalkingGrants(t, func(k int) { walked += k })
+	rbac.SetReadingEntries(t, func(k int) { entries += k })
+	adding := func(group, id string) (int, int) {
+		t.Helper()
+		walked, entries = 0, 0
+		if err := h.authz.ChangeMembers(ctx, mgr, "t1", []rbac.Member{{Group: group, Principal: identity(id)}}, nil); err != nil {
+			t.Fatal(err)
+		}
+		return walked, entries
+	}
+	one, oneRead := adding("one", "dan")
+	many, manyRead := adding("many", "bob")
+	t.Logf("walked %d grants and read %d entries adding a member to a group granted a role on one cluster, and %d and %d to one granted it on %d", one, oneRead, many, manyRead, s)
+	if many-one >= s*r || manyRead-oneRead >= s*r {
+		t.Errorf("adding a member to a group granted a role on one cluster walked %d grants and read %d entries of roles and what the constraints answered, and %d and %d to one granted it on %d, each in a workspace of its own, by an actor holding conditional grants of %d roles giving it on the tenant, ending after, and grants on each workspace",
+			one, oneRead, many, manyRead, s, r)
+	}
+}
+
 // Nor does it ask, for each scope it reaches, each role of the actor's grants giving nothing asked
 // whether it gives what deciding the roles granted there asks, where they are other roles on each:
 // whether one gives something a grant of a role asks is found once for the call. Adding a member to

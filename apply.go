@@ -1878,35 +1878,67 @@ func (a *Authorizer) authoritiesIn(ctx context.Context, q DB, actor Subject, ten
 	aus := make([]authority, len(on))
 	common := map[string]*heldCommon{}
 	// Where many scopes hold the same grants above them, they share what of the index is found of
-	// those, each finding its own on the scope itself apart (heldCommon).
-	baseAt, ownAt, full, bases := make([][]int, len(on)), make([][]int, len(on)), make([]string, len(on)), make([]string, len(on))
-	for i := range on {
-		full[i] = positionsKey(heldAt[i])
-		bases[i] = full[i]
-		for j, k := range heldAt[i] {
-			if held[k].scope == paths[i][0] {
-				ownAt[i] = append(ownAt[i], j)
-			}
-		}
-		if n := len(heldAt[i]) - len(ownAt[i]); len(ownAt[i]) > 0 && n > 0 {
-			above := make([]int, 0, n)
-			baseAt[i] = make([]int, 0, n)
-			for j, k := range heldAt[i] {
-				if held[k].scope != paths[i][0] {
-					above, baseAt[i] = append(above, k), append(baseAt[i], j)
-				}
-			}
-			bases[i] = positionsKey(above)
-		}
+	// those, each finding its own apart (heldCommon): those on the scope and the containers nearest
+	// it, as deep as leaves the rest the same as other scopes'. Split only at the scope itself, a
+	// grant of the actor's on each scope's workspace left every scope its own, and adding a member to
+	// a group granted a role on 5,000 clusters, by an actor holding conditional grants of 300 roles
+	// on the tenant and a grant on each cluster's workspace, took 8.7 s, against 2.8 s with every
+	// cluster in one.
+	type splitAt struct {
+		key           string
+		baseAt, ownAt []int
 	}
-	// Only where several scopes would find those above them apart, each holding no more on itself:
-	// for one, or one holding most of its grants on itself, it costs more than it saves, and a
+	full, splits := make([]string, len(on)), make([][]splitAt, len(on))
+	// Only where several scopes would find those above them apart, each holding no more below them:
+	// for one, or one holding most of its grants below them, it costs more than it saves, and a
 	// change to members reaching a cluster where the actor held 300 grants took 4% longer.
-	split := func(i int) bool { return len(ownAt[i]) > 0 && len(ownAt[i]) <= len(baseAt[i]) }
 	splitting := map[string]int{}
 	for i := range on {
-		if split(i) {
-			splitting[bases[i]]++
+		full[i] = positionsKey(heldAt[i])
+		depth := map[string]int{}
+		for d, k := range paths[i] {
+			depth[k] = d
+		}
+		// Each depth adding grants below it, nearest first.
+		for d := 1; d < len(paths[i]); d++ {
+			var own, base, above []int
+			adds := false
+			for j, k := range heldAt[i] {
+				if at := depth[held[k].scope]; at < d {
+					own, adds = append(own, j), adds || at == d-1
+				} else {
+					base, above = append(base, j), append(above, k)
+				}
+			}
+			if len(own) > len(base) {
+				break
+			}
+			if !adds || len(own) == 0 {
+				continue
+			}
+			splits[i] = append(splits[i], splitAt{key: positionsKey(above), baseAt: base, ownAt: own})
+			splitting[splits[i][len(splits[i])-1].key]++
+		}
+	}
+	// Each scope splits at the nearest depth whose grants above it another scope splits on too, and
+	// only where one still does once each has chosen; not one holding the same grants as another,
+	// which shares them all: split, every cluster of a workspace where the actor held a grant read
+	// it apart, and a change to members reaching 1,000 took 15% longer.
+	whole := map[string]int{}
+	for i := range on {
+		whole[full[i]]++
+	}
+	chosen, sharing := make([]*splitAt, len(on)), map[string]int{}
+	for i := range on {
+		if whole[full[i]] > 1 {
+			continue
+		}
+		for n := range splits[i] {
+			if sp := &splits[i][n]; splitting[sp.key] > 1 {
+				chosen[i] = sp
+				sharing[sp.key]++
+				break
+			}
 		}
 	}
 	for i, r := range on {
@@ -1922,12 +1954,12 @@ func (a *Authorizer) authoritiesIn(ctx context.Context, q DB, actor Subject, ten
 		aus[i].values, aus[i].subjects = values, parsed
 		k := full[i]
 		ck := k
-		if split(i) && splitting[bases[i]] > 1 {
-			ck = bases[i]
-			aus[i].index.ownAt = ownAt[i]
+		if sp := chosen[i]; sp != nil && sharing[sp.key] > 1 {
+			ck = sp.key
+			aus[i].index.ownAt = sp.ownAt
 			// Where the others are all after them, the grants common is of are at their own positions.
-			if baseAt[i][len(baseAt[i])-1] >= len(baseAt[i]) {
-				aus[i].index.baseAt = baseAt[i]
+			if sp.baseAt[len(sp.baseAt)-1] >= len(sp.baseAt) {
+				aus[i].index.baseAt = sp.baseAt
 			}
 		}
 		if common[ck] == nil {
