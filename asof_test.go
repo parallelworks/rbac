@@ -252,7 +252,8 @@ func TestAsOfLeavesTheHostsTransactionAsItWas(t *testing.T) {
 // PostgreSQL's connection refuse the savepoint's rollback: AsOf returned the read's error alone, or
 // on a panic nothing, and left the host's transaction reading the past by AsOf's settings, where a
 // check allowed what a grant deleted since gave. It says the host's transaction must be rolled
-// back (ErrRollback), panicking with it where the read panicked.
+// back (ErrRollback), panicking with it where the read panicked, and a call on that transaction
+// refuses it until it is.
 func TestAsOfWhoseReadLeavesRowsOpenOnTheHostsTransactionSaysToRollItBack(t *testing.T) {
 	failed := errors.New("read failed")
 	for _, mode := range []string{"panics", "fails", "a constraint"} {
@@ -318,7 +319,49 @@ func TestAsOfWhoseReadLeavesRowsOpenOnTheHostsTransactionSaysToRollItBack(t *tes
 			if !errors.Is(err, rbac.ErrRollback) || mode != "a constraint" && !errors.Is(err, failed) {
 				t.Errorf("AsOf with rows left open: %v", err)
 			}
+			// Until the host rolls back, a call on its transaction refuses it rather than read the
+			// past, where u's grant, deleted since, allowed.
+			if err := h.authz.WithTx(tx).Authorize(ctx, u, login, cluster); !errors.Is(err, rbac.ErrRollback) {
+				t.Errorf("Authorize on the host's transaction after AsOf: %v", err)
+			}
+			if grants, err := h.authz.WithTx(tx).Grants(ctx, "t1", rbac.GrantFilter{Principals: []rbac.Principal{u.Principal}}); !errors.Is(err, rbac.ErrRollback) {
+				t.Errorf("Grants on the host's transaction after AsOf = %+v, %v", grants, err)
+			}
 		})
+	}
+}
+
+// Within AsOf's read under WithTx, a call on another Authorizer bound to the host's transaction,
+// rather than the one read is given, read the past as the present, allowing what a grant deleted
+// since gave. It refuses it, as on a transaction AsOf's savepoint was left standing in.
+func TestACallWithinAsOfsReadOnAnotherAuthorizerOfTheHostsTransactionRefusesIt(t *testing.T) {
+	h := setup(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	u := h.as(t, "u")
+	h.seed(t, grant(cluster.Scope(), "cluster.login", rbac.User, "u"))
+	at := dbNow(t, h)
+	if _, err := h.pool.Exec(ctx, `DELETE FROM rbac_grants WHERE principal_id = 'u'`); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := h.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	if err := h.authz.WithTx(tx).AsOf(ctx, "t1", at, func(b *rbac.Authorizer) error {
+		if err := b.Authorize(ctx, u, login, cluster); err != nil {
+			t.Errorf("as of the time, on the Authorizer read is given: %v", err)
+		}
+		if err := h.authz.WithTx(tx).Authorize(ctx, u, login, cluster); !errors.Is(err, rbac.ErrRollback) {
+			t.Errorf("on another Authorizer of the host's transaction: %v", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.authz.WithTx(tx).Authorize(ctx, u, login, cluster); !errors.Is(err, rbac.ErrDenied) {
+		t.Errorf("once AsOf returns: %v", err)
 	}
 }
 

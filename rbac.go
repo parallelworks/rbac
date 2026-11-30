@@ -1732,7 +1732,8 @@ func plannedQuery(ctx context.Context, q DB, settings []setting, sql string, arg
 			return ended(tx, finish(ctx, tx.Commit))
 		}}, nil
 	}
-	br := batcher.SendBatch(ctx, settingBatch(settings, stmt(nil, sql, args...)))
+	_, past := q.(asOfTx)
+	br := batcher.SendBatch(ctx, settingBatch(!past, settings, stmt(nil, sql, args...)))
 	// The first error the batch meets is the one returned, as closing it meets it again.
 	closing := func(err error) error {
 		if cerr := br.Close(); err == nil {
@@ -1740,7 +1741,7 @@ func plannedQuery(ctx context.Context, q DB, settings []setting, sql string, arg
 		}
 		return err
 	}
-	if _, err := br.Exec(); err != nil {
+	if err := settingsSet(br, !past); err != nil {
 		return nil, closing(err)
 	}
 	rows, err := br.Query()
@@ -1860,7 +1861,8 @@ func plannedSteps(ctx context.Context, q DB, settings []setting, stmts ...statem
 	if !ok {
 		return savepoint(ctx, q, func(tx pgx.Tx) error { return plannedSteps(ctx, tx, settings, stmts...) })
 	}
-	br := batcher.SendBatch(ctx, settingBatch(settings, stmts...))
+	_, past := q.(asOfTx)
+	br := batcher.SendBatch(ctx, settingBatch(!past, settings, stmts...))
 	var rows pgx.Rows
 	defer func() {
 		if rows != nil {
@@ -1870,7 +1872,7 @@ func plannedSteps(ctx context.Context, q DB, settings []setting, stmts ...statem
 			err = cerr
 		}
 	}()
-	if _, err := br.Exec(); err != nil {
+	if err := settingsSet(br, !past); err != nil {
 		return err
 	}
 	for _, s := range stmts {
@@ -1901,7 +1903,7 @@ var unconverted = setting{"client_encoding", "UTF8"}
 
 // settingBatch is a batch setting settings, exactly and unconverted, keeping each one's value in a
 // variable of the package's own, running stmts, and putting each back.
-func settingBatch(settings []setting, stmts ...statement) *pgx.Batch {
+func settingBatch(live bool, settings []setting, stmts ...statement) *pgx.Batch {
 	settings = append(slices.Clone(settings), exactly, unconverted)
 	set, put, names := make([]string, len(settings)), make([]string, len(settings)), make([]any, 0, len(settings))
 	values := make([]any, 0, 2*len(settings))
@@ -1910,6 +1912,9 @@ func settingBatch(settings []setting, stmts ...statement) *pgx.Batch {
 		put[i] = fmt.Sprintf("set_config($%d, current_setting('rbac.' || $%[1]d), true)", i+1)
 		values, names = append(values, s.name, s.value), append(names, s.name)
 	}
+	if live {
+		set = append([]string{`coalesce(pg_catalog.current_setting('rbac.as_of', true), '')`}, set...)
+	}
 	b := &pgx.Batch{}
 	b.Queue(`SELECT `+strings.Join(set, ", "), values...)
 	for _, s := range stmts {
@@ -1917,6 +1922,47 @@ func settingBatch(settings []setting, stmts ...statement) *pgx.Batch {
 	}
 	b.Queue(`SELECT `+strings.Join(put, ", "), names...)
 	return b
+}
+
+// settingsSet reads the first statement of a batch settingBatch made, which for a live call reads
+// too whether the transaction reads as of a time: AsOf's savepoint left standing beside rows a hook
+// or its read left open, which AsOf says (ErrRollback), keeps its settings, and every table is then
+// read as it was, a grant deleted since allowing as before. So a call that isn't AsOf's refuses that
+// transaction, in the statement it sends first anyway, rather than read the past as the present.
+func settingsSet(br pgx.BatchResults, live bool) error {
+	if !live {
+		_, err := br.Exec()
+		return err
+	}
+	rows, err := br.Query()
+	if err != nil {
+		return err
+	}
+	past := rows.Next() && len(rows.RawValues()[0]) > 0
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if past {
+		return errReadingThePast
+	}
+	return nil
+}
+
+// errReadingThePast refuses a call on a transaction AsOf's settings stand in, other than on the
+// Authorizer its read is given.
+var errReadingThePast = fmt.Errorf("%w: the transaction reads as of a time, by an AsOf's settings: its savepoint was left standing, or the call was made within its read on an Authorizer other than the one the read is given", ErrRollback)
+
+// asOfTx is the transaction AsOf's read runs in, which, unlike any other, may read as of a time
+// (settingsSet). What it begins does too.
+type asOfTx struct{ pgx.Tx }
+
+func (t asOfTx) Begin(ctx context.Context) (pgx.Tx, error) {
+	tx, err := t.Tx.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return asOfTx{tx}, nil
 }
 
 // into is a read for planned of a statement that returns one row, as an aggregate does, scanning it

@@ -44,7 +44,8 @@ import (
 // for one goroutine at a time: for an access review in parallel, run several AsOf calls on a pool's
 // Authorizer, each on its own goroutine. Make read's calls on it, not on the Authorizer AsOf was
 // called on: one bound to a transaction, as WithTx's, runs in AsOf's savepoint until AsOf returns,
-// and so reads the past, and one on a pool reads the tables as they are now.
+// where it would read the past as the present, so it refuses that (ErrRollback), and one on a pool
+// reads the tables as they are now.
 //
 // It reads in one transaction, or a savepoint of the host's under WithTx, which it makes READ ONLY
 // and rolls back, even once ctx is done, with the schema of history's views that migrating makes
@@ -124,7 +125,8 @@ func (a *Authorizer) AsOf(ctx context.Context, tenant string, at time.Time, read
 	// Once ctx is done, a rollback on it isn't sent: a savepoint of the host's left standing keeps
 	// its settings in its transaction, which then reads the past, and can't write. One that can't
 	// roll back, as beside rows read left open on the host's transaction, it says stands
-	// (stands), and so where read panicked.
+	// (stands), and so where read panicked; and every other call refuses that transaction until the
+	// host rolls it back (settingsSet).
 	var stood standIns
 	returned := false
 	defer func() {
@@ -504,6 +506,7 @@ func (a *Authorizer) readAsOf(ctx context.Context, tx pgx.Tx, tenant string, at 
 	if _, err := tx.Exec(ctx, `DISCARD PLANS`); err != nil {
 		return standIns{}, err
 	}
+	tx = asOfTx{tx}
 	b := *a
 	b.db, b.asOf, b.history, b.schema = tx, true, historyTable(schema), schema
 	b.cfg.Now = func() time.Time { return at }
