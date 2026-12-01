@@ -1901,26 +1901,49 @@ func (a *Authorizer) authoritiesIn(ctx context.Context, q DB, actor Subject, ten
 	// for one, or one holding most of its grants below them, it costs more than it saves, and a
 	// change to members reaching a cluster where the actor held 300 grants took 4% longer.
 	splitting := map[string]int{}
+	// Every path holds the tenant's scope, where the actor's grants mostly are: those told once for
+	// the call, as compared with each path's scopes, they took a change reaching 5,000 clusters 2%
+	// longer.
+	tenantKey := TenantRoot(tenant).Key()
+	onTenant := make([]bool, len(held))
+	for k, h := range held {
+		onTenant[k] = h.scope == tenantKey
+	}
+	var depthOf, count []int
 	for i := range on {
 		if whole[full[i]] > 1 {
 			continue
 		}
+		// How deep on its path each grant is, and how many are at each depth.
+		depthOf = slices.Grow(depthOf[:0], len(heldAt[i]))[:len(heldAt[i])]
+		count = slices.Grow(count[:0], len(paths[i]))[:len(paths[i])]
+		clear(count)
+		atTenant := slices.Index(paths[i], tenantKey)
+		for j, k := range heldAt[i] {
+			d := atTenant
+			if !onTenant[k] {
+				d = slices.Index(paths[i], held[k].scope)
+			}
+			depthOf[j] = d
+			count[d]++
+		}
 		// Each depth adding grants below it, nearest first.
+		below := 0
 		for d := 1; d < len(paths[i]); d++ {
-			var own, base, above []int
-			adds := false
+			below += count[d-1]
+			if n := len(heldAt[i]) - below; below > n {
+				break
+			}
+			if count[d-1] == 0 {
+				continue
+			}
+			own, base, above := make([]int, 0, below), make([]int, 0, len(heldAt[i])-below), make([]int, 0, len(heldAt[i])-below)
 			for j, k := range heldAt[i] {
-				if at := slices.Index(paths[i], held[k].scope); at < d {
-					own, adds = append(own, j), adds || at == d-1
+				if depthOf[j] < d {
+					own = append(own, j)
 				} else {
 					base, above = append(base, j), append(above, k)
 				}
-			}
-			if len(own) > len(base) {
-				break
-			}
-			if !adds || len(own) == 0 {
-				continue
 			}
 			splits[i] = append(splits[i], splitAt{key: positionsKey(above), baseAt: base, ownAt: own})
 			splitting[splits[i][len(splits[i])-1].key]++
