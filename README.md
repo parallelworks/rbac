@@ -85,20 +85,23 @@ if err := authz.Authorize(ctx, subject, "cluster:login", cluster); err != nil {
   clusters 10.1 s, against 0.1 s without them. Nor does a change to members redo, for each scope
   it reaches, what turns only on the actor's grants: what deciding a grant of each role asks is
   found once for the call, and so is each of those grants' roles that gives none of it, whatever
-  other roles a scope grants beside it; where the actor holds the same grants above the scopes, as
-  all on the tenant, it walks them, finds which give each permission, how long they last and which
-  of them to read for an end once for all those scopes, each scope walking only those it holds on
-  itself and reading only the conditions it decides by; and the denies on a scope's path,
-  and those exempting the actor until a time, are indexed by what they list where that is less than
-  what the actor's roles give. Redoing them for each, adding a member to a group granted a role on
-  1,000 clusters took 9.9 s by an actor holding conditional grants, ending after, of 300 roles
-  giving what the role listed and of one giving none of it, against 1.5 s without that one, and
-  3.6 s granted a role listing 64 roles of 1,000 permissions, beside one such grant of a role giving
-  one of them, against 0.2 s without it, and 12.1 s granted other roles on each cluster, by an actor
-  holding such grants of 300 roles giving one permission each, nothing asked; on 5,000 clusters, by
-  an actor holding conditional grants of 300 roles on the tenant, 5.9 s, against 0.4 s without them,
-  and 4.7 s holding a grant on each cluster too; and on 200 clusters, by one holding 100 roles of
-  1,000 permissions on the tenant, 15.3 s beside a deny binding it of a permission none gave, against
+  other roles a scope grants beside it, and however many permissions the role holds; where the actor
+  holds the same grants above the scopes, as all on the tenant, it walks them, finds which give each
+  permission, how long they last and which of them to read for an end once for all those scopes,
+  each scope walking only those it holds on itself or on the containers between it and those, as its
+  workspace, and reading only the conditions it decides by; and the denies on a scope's path, and
+  those exempting the actor until a time, are indexed by what they list where that is less than what
+  the actor's roles give. Redoing them for each, adding a member to a group granted a role on 1,000
+  clusters took 9.9 s by an actor holding conditional grants, ending after, of 300 roles giving what
+  the role listed and of one giving none of it, against 1.5 s without that one, and 3.6 s granted a
+  role listing 64 roles of 1,000 permissions, beside one such grant of a role giving one of them,
+  against 0.2 s without it, and 12.1 s granted other roles on each cluster, by an actor holding such
+  grants of 300 roles giving one permission each, nothing asked, and 13.7 s by one holding 300 roles
+  of more permissions than asked giving them and 300 giving none; on 5,000 clusters, by an actor
+  holding conditional grants of 300 roles on the tenant, 5.9 s, against 0.4 s without them, 4.7 s
+  holding a grant on each cluster too, and 8.7 s holding one on each cluster's workspace, against
+  2.8 s with every cluster in one; and on 200 clusters, by one holding 100 roles of 1,000
+  permissions on the tenant, 15.3 s beside a deny binding it of a permission none gave, against
   0.2 s without the deny. `Grantable` lists the roles a subject may grant, unconditionally and for
   good, for an access screen.
 - **Until when:** what the actor hands on it holds until the grant ends. What it holds only through
