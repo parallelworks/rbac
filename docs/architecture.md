@@ -1559,7 +1559,7 @@ flowchart TB
   call ignored that: a change `OnChange` vetoed committed with the host's transaction, and `AsOf`
   left its settings, so checks on that transaction read every table as of its time and allowed what
   a grant deleted since gave. Every end of a savepoint, a change's (`savepoint`), a read's on a DB
-  sending no batch (`plannedQuery`, `plannedSteps`), `AsOf`'s and the one `repeatableRead` rolls
+  sending no batch (`plannedQueryOf`, `plannedStepsOf`), `AsOf`'s and the one `repeatableRead` rolls
   back, reads the connection once it fails (`stands`): still open, and in a transaction, it stands,
   and the call's error, or the error a panic through it panics with again, matches `ErrRollback`,
   which tells the host to roll back. But a commit or release PostgreSQL refused, of what isn't known
@@ -1568,8 +1568,12 @@ flowchart TB
   goroutine beginning on it, and said its transaction stood; a savepoint's release refused aborts
   the host's transaction, so nothing in it can commit or be read. As a host may yet go on in that transaction, the statement
   setting planner settings that every read and change sends first (`settingBatch`) reads
-  `rbac.as_of` too, in the same round trip, and every check, list, search and change but one on the
-  transaction `AsOf`'s read runs in (`asOfTx`) refuses one where it is set (`settingsSet`), and a
+  `rbac.as_of` too, in the same round trip, and every check, list, search and change refuses one
+  where it is set (`settingsSet`), but those of the Authorizer `AsOf`'s read is given (`asOf`),
+  which pass that to the statements they send (`plannedStepsOf`, `plannedQueryOf`): decided by the
+  DB's type instead, every way a host's hook could make another Authorizer of the read's transaction
+  carried it, `New` of it, of a DB wrapping it or of a savepoint begun on it, and read the time's rows
+  by the present clock, allowing grants and label values revoked since; and a
   `Filter` condition of no time keeps no row there, and one `AsOf`'s read built none but where
   that read's `rbac.as_of` stands, as once it returns it would read the tables as they are now by a
   time past, costing nothing measurable: 2,000 `Authorize`
@@ -1651,7 +1655,7 @@ flowchart TB
   gone, so an ordinary check costs what it did. Conflicts reads in one statement, the custom roles with their
   grants, as a check and `broadExcludes` read them, so it lists what one moment held under `WithTx`
   too, with JIT off for it (`withoutJIT`). A read that sets planner settings for its own statements
-  alone (`planned`, `plannedSteps`, `plannedQuery`), as that, `Holders`' read of label values, every
+  alone (`planned`, `plannedStepsOf`, `plannedQuery`), as that, `Holders`' read of label values, every
   read and change of the tables (`indexed`) and a change bounding a scope's conditions (`seeking`)
   do, sends them in one batch between a statement setting them, and `gin_fuzzy_search_limit` to 0
   (`exactly`), whatever the read's settings, which keeps each one's value in a variable of the

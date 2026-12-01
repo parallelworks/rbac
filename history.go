@@ -81,7 +81,7 @@ func (a *Authorizer) recording(ctx context.Context, tx pgx.Tx, actor Principal, 
 	// In a batch (planned), which sends it in UTF8 whatever the session's client_encoding: a host's
 	// DB wrapper can set another before each statement, after the change's transaction set UTF8
 	// (inUTF8), and history would then name another actor.
-	if err := planned(ctx, tx, nil, nil, `SELECT set_config('rbac.change', $1, true)`, string(b)); err != nil {
+	if err := a.planned(ctx, tx, nil, nil, `SELECT set_config('rbac.change', $1, true)`, string(b)); err != nil {
 		return nil, err
 	}
 	// In a transaction of its own that hands nothing to OnChange, nothing writes after the change,
@@ -770,7 +770,7 @@ func (a *Authorizer) History(ctx context.Context, after Cursor, limit int) ([]Re
 		// history's table in ASCII (historyTableNamed), as the batch's statement may be parsed in
 		// either encoding.
 		table := historyTableNamed(named)
-		rows, err := plannedQuery(ctx, tx, nil, `
+		rows, err := a.plannedQuery(ctx, tx, nil, `
 			SELECT id, txid, recorded_at, effective_at, tenant, entity, key, op, coalesce(principal, ''), coalesce(role, ''),
 			  coalesce(scope, ''), coalesce(group_id, ''), expires_at, before, after, actor, on_behalf_of, how, request, reason, db_user,
 			  (SELECT max(c.effective_at) FROM `+table+` c WHERE c.entity = 'commit' AND c.txid = p.txid

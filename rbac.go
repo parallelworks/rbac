@@ -613,7 +613,9 @@ type Constraint struct {
 	// Deny may query the host's pool there too; but under AsOf, as under WithTx, q is a transaction
 	// that holds one of the pool's connections while Deny runs, so query q: a query of the pool
 	// waits for another connection, which on a busy pool may never come. Under AsOf, q reads as of
-	// its time, but a call on an Authorizer WithTx makes of it refuses as ErrRollback.
+	// its time to the host's own queries, but the package reads it so only for the Authorizer AsOf's
+	// read is given: a call on any other Authorizer of it refuses as ErrRollback, however it was made,
+	// with WithTx or New, of q, of a DB wrapping it, or of a savepoint begun on it.
 	Deny func(ctx context.Context, q DB, in ConstraintInput) (bool, error)
 }
 
@@ -805,9 +807,10 @@ var (
 	// transaction, so nothing in it can commit or be read, isn't matched: the call can't tell a
 	// savepoint there from a transaction of its own that refused commit, whose connection a pool may
 	// have handed to another goroutine by then. Until the host rolls back, a check, list, search or
-	// change on a transaction AsOf's savepoint left its settings in matches it too, but on the
-	// Authorizer AsOf's read is given, as one made within that read on another Authorizer of the
-	// transaction does, as one a hook makes of the transaction it is given with WithTx.
+	// change on a transaction AsOf's settings stand in matches it too, but on the Authorizer AsOf's
+	// read is given: on any other Authorizer, as one AsOf was called on, made within that read, or one
+	// a hook makes of the transaction it is given, with WithTx or New, of a DB wrapping it, or of a
+	// savepoint begun on it. Which may read as of a time is the Authorizer, not the DB it runs on.
 	ErrRollback = errors.New("rbac: the call's savepoint stands in the host's transaction, which must be rolled back")
 )
 
@@ -1405,16 +1408,6 @@ func (a *Authorizer) WithTx(tx pgx.Tx) *Authorizer {
 	if a.asOf {
 		return a
 	}
-	// AsOf's transaction reads as of a time for the Authorizer its read is given alone: on another,
-	// as one a hook given it makes, a call refuses, as on any other Authorizer of it, rather than
-	// read the time's rows by the present clock (errReadingThePast).
-	for {
-		t, ok := tx.(asOfTx)
-		if !ok {
-			break
-		}
-		tx = t.Tx
-	}
 	b := *a
 	b.db = tx
 	return &b
@@ -1712,7 +1705,7 @@ func (a *Authorizer) readIndexed(ctx context.Context, q DB, read func(pgx.Rows) 
 		}
 		return read(rows)
 	}
-	return planned(ctx, q, indexed, read, sql, args...)
+	return a.planned(ctx, q, indexed, read, sql, args...)
 }
 
 // queryIndexed is q.Query of sql with indexed for its plan alone (plannedQuery), but as of a time, as
@@ -1721,7 +1714,7 @@ func (a *Authorizer) queryIndexed(ctx context.Context, q DB, sql string, args ..
 	if a.history != "" {
 		return q.Query(ctx, sql, args...)
 	}
-	return plannedQuery(ctx, q, indexed, sql, args...)
+	return a.plannedQuery(ctx, q, indexed, sql, args...)
 }
 
 // queryByIndexes is q.Query of sql with indexed for its plan alone (plannedQuery), for a change's
@@ -1730,16 +1723,32 @@ func queryByIndexes(ctx context.Context, q DB, sql string, args ...any) (pgx.Row
 	return plannedQuery(ctx, q, indexed, sql, args...)
 }
 
+// queryByIndexes is queryByIndexes for a call of a, which reads as of a time where a is AsOf's.
+func (a *Authorizer) queryByIndexes(ctx context.Context, q DB, sql string, args ...any) (pgx.Rows, error) {
+	return plannedQueryOf(ctx, a.asOf, q, indexed, sql, args...)
+}
+
 // queryRowIndexed is queryIndexed of a statement read for one row, as QueryRow reads it.
 func (a *Authorizer) queryRowIndexed(ctx context.Context, q DB, sql string, args ...any) pgx.Row {
 	rows, err := a.queryIndexed(ctx, q, sql, args...)
 	return firstRow{rows: rows, err: err}
 }
 
-// plannedQuery is plannedSteps of sql alone, whose rows it returns to be read on: the batch is read
+// plannedQuery is plannedStepsOf of sql alone, whose rows it returns to be read on: the batch is read
 // to its end, the statement putting the settings back with it, as they are closed, or once the last
-// is read, so the error that statement or the batch meets is theirs.
+// is read, so the error that statement or the batch meets is theirs. It reads as the present
+// (plannedStepsOf).
 func plannedQuery(ctx context.Context, q DB, settings []setting, sql string, args ...any) (pgx.Rows, error) {
+	return plannedQueryOf(ctx, false, q, settings, sql, args...)
+}
+
+// plannedQuery is plannedQuery for a call of a, which reads as of a time where a is AsOf's.
+func (a *Authorizer) plannedQuery(ctx context.Context, q DB, settings []setting, sql string, args ...any) (pgx.Rows, error) {
+	return plannedQueryOf(ctx, a.asOf, q, settings, sql, args...)
+}
+
+// plannedQueryOf is plannedQuery, reading as of a time where past, as plannedStepsOf.
+func plannedQueryOf(ctx context.Context, past bool, q DB, settings []setting, sql string, args ...any) (pgx.Rows, error) {
 	batcher, ok := q.(interface {
 		SendBatch(context.Context, *pgx.Batch) pgx.BatchResults
 	})
@@ -1748,7 +1757,7 @@ func plannedQuery(ctx context.Context, q DB, settings []setting, sql string, arg
 		if err != nil {
 			return nil, err
 		}
-		rows, err := plannedQuery(ctx, tx, settings, sql, args...)
+		rows, err := plannedQueryOf(ctx, past, tx, settings, sql, args...)
 		if err != nil {
 			return nil, rollingBack(ctx, tx, err)
 		}
@@ -1759,7 +1768,6 @@ func plannedQuery(ctx context.Context, q DB, settings []setting, sql string, arg
 			return released(tx, finish(ctx, tx.Commit), false)
 		}}, nil
 	}
-	_, past := q.(asOfTx)
 	br := batcher.SendBatch(ctx, settingBatch(!past, settings, stmt(nil, sql, args...)))
 	// The first error the batch meets is the one returned, as closing it meets it again.
 	closing := func(err error) error {
@@ -1839,7 +1847,7 @@ func (r firstRow) Scan(dest ...any) error {
 	return r.rows.Err()
 }
 
-// statement is one plannedSteps sends, with its arguments and the read of its rows, nil for none.
+// statement is one plannedStepsOf sends, with its arguments and the read of its rows, nil for none.
 type statement struct {
 	sql  string
 	args []any
@@ -1851,44 +1859,61 @@ func stmt(read func(pgx.Rows) error, sql string, args ...any) statement {
 	return statement{sql: sql, args: args, read: read}
 }
 
-// byIndexes runs stmts on tx, in order, in one round trip, each planned with indexed (plannedSteps):
+// byIndexes runs stmts on tx, in order, in one round trip, each planned with indexed (plannedStepsOf):
 // a change's statements, as they read, lock and delete rows by key. A statement planned while its
 // table fit in a page reads the page whole whatever its shape, as reading one page costs less than
 // descending any index, and a session keeps the plan until the table is analyzed again, by when it
 // can have grown by thousands of pages: only the setting pins such a plan to an index.
 func byIndexes(ctx context.Context, tx DB, stmts ...statement) error {
+	return byIndexesOf(ctx, false, tx, stmts...)
+}
+
+// byIndexes is byIndexes for a call of a, which reads as of a time where a is AsOf's.
+func (a *Authorizer) byIndexes(ctx context.Context, tx DB, stmts ...statement) error {
+	return byIndexesOf(ctx, a.asOf, tx, stmts...)
+}
+
+func byIndexesOf(ctx context.Context, past bool, tx DB, stmts ...statement) error {
 	if len(stmts) == 0 {
 		return nil
 	}
-	return plannedSteps(ctx, tx, indexed, stmts...)
+	return plannedStepsOf(ctx, past, tx, indexed, stmts...)
 }
 
 // planned runs sql on q with settings for its plan alone, and hands its rows to read, in one round
-// trip (plannedSteps).
+// trip (plannedStepsOf), as the present.
 func planned(ctx context.Context, q DB, settings []setting, read func(pgx.Rows) error, sql string, args ...any) error {
-	return plannedSteps(ctx, q, settings, stmt(read, sql, args...))
+	return plannedStepsOf(ctx, false, q, settings, stmt(read, sql, args...))
 }
 
-// plannedSteps runs stmts on q, in order, with settings for their plans alone, and hands each one's
-// rows to its read, in one round trip: a batch sets them, keeping each one's value in a variable of
-// the package's own, runs the statements and puts each back, on a pool in a transaction of its own and
-// under WithTx in the host's, which goes on past it. Sent with them, the statement putting them back
-// runs once they have, however the call goes on: where one fails, the batch runs nothing after it,
-// and the rollback, a transaction's or a savepoint's, puts them back; and the batch is closed where
-// a read fails or panics too, so the pool, or a host recovering in its transaction, has the
-// connection back. A ctx done before it is sent sends none of it. On a host's own DB that sends no
-// batch, it runs in a savepoint of what its Begin begins. Nothing runs on the session between the
-// batch's statements, so no other read, of this schema's tables or another's, can change the
-// variables in between; a variable of each call of its own would add one more to the session for
-// good at every call.
-func plannedSteps(ctx context.Context, q DB, settings []setting, stmts ...statement) (err error) {
+// planned is planned for a call of a, which reads as of a time where a is AsOf's.
+func (a *Authorizer) planned(ctx context.Context, q DB, settings []setting, read func(pgx.Rows) error, sql string, args ...any) error {
+	return plannedStepsOf(ctx, a.asOf, q, settings, stmt(read, sql, args...))
+}
+
+// plannedStepsOf runs stmts on q, in order, with settings for their plans alone, and hands each
+// one's rows to its read, in one round trip: a batch sets them, keeping each one's value in a
+// variable of the package's own, runs the statements and puts each back, on a pool in a transaction
+// of its own and under WithTx in the host's, which goes on past it. Sent with them, the statement
+// putting them back runs once they have, however the call goes on: where one fails, the batch runs
+// nothing after it, and the rollback, a transaction's or a savepoint's, puts them back; and the batch
+// is closed where a read fails or panics too, so the pool, or a host recovering in its transaction,
+// has the connection back. A ctx done before it is sent sends none of it. On a host's own DB that
+// sends no batch, it runs in a savepoint of what its Begin begins. Nothing runs on the session
+// between the batch's statements, so no other read, of this schema's tables or another's, can change
+// the variables in between; a variable of each call of its own would add one more to the session for
+// good at every call. It reads as of a time only where past: for the Authorizer AsOf's read is
+// given, and AsOf's own checks of its transaction, alone. Every other refuses a transaction AsOf's
+// settings stand in (settingsSet), whatever DB it was given: one a hook makes with New or WithTx of
+// the transaction the read's calls give it, of a DB wrapping that, or of a savepoint it begins there,
+// would read the time's rows by the present clock, as a grant deleted since allowing.
+func plannedStepsOf(ctx context.Context, past bool, q DB, settings []setting, stmts ...statement) (err error) {
 	batcher, ok := q.(interface {
 		SendBatch(context.Context, *pgx.Batch) pgx.BatchResults
 	})
 	if !ok {
-		return savepoint(ctx, q, func(tx pgx.Tx) error { return plannedSteps(ctx, tx, settings, stmts...) })
+		return savepoint(ctx, q, func(tx pgx.Tx) error { return plannedStepsOf(ctx, past, tx, settings, stmts...) })
 	}
-	_, past := q.(asOfTx)
 	br := batcher.SendBatch(ctx, settingBatch(!past, settings, stmts...))
 	var rows pgx.Rows
 	defer func() {
@@ -1980,21 +2005,9 @@ func settingsSet(br pgx.BatchResults, live bool) error {
 	return nil
 }
 
-// errReadingThePast refuses a call on a transaction AsOf's settings stand in, other than on the
-// Authorizer its read is given.
+// errReadingThePast refuses a call on a transaction AsOf's settings stand in, on any Authorizer but
+// the one its read is given, whatever DB it runs on.
 var errReadingThePast = fmt.Errorf("%w: the transaction reads as of a time, by an AsOf's settings: its savepoint was left standing, or the call was made within its read on an Authorizer other than the one the read is given", ErrRollback)
-
-// asOfTx is the transaction AsOf's read runs in, which, unlike any other, may read as of a time
-// (settingsSet). What it begins does too.
-type asOfTx struct{ pgx.Tx }
-
-func (t asOfTx) Begin(ctx context.Context) (pgx.Tx, error) {
-	tx, err := t.Tx.Begin(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return asOfTx{tx}, nil
-}
 
 // into is a read for planned of a statement that returns one row, as an aggregate does, scanning it
 // into dest.

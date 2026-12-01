@@ -194,7 +194,7 @@ func (a *Authorizer) requirementsBounded(ctx context.Context, tx pgx.Tx, tenant 
 		return nil
 	}
 	var others []string
-	if err := planned(ctx, tx, seeking, into(&others), `SELECT coalesce(array_agg(DISTINCT requires), '{}') FROM (SELECT requires FROM rbac_eligibilities
+	if err := a.planned(ctx, tx, seeking, into(&others), `SELECT coalesce(array_agg(DISTINCT requires), '{}') FROM (SELECT requires FROM rbac_eligibilities
 		WHERE (scope, role, tenant, principal) >= ($2, $3, $1, 'group:') AND (scope, role, tenant, principal) < ($2, $3, $1, 'group;')
 		  AND principal <> $4 AND requires <> '' AND (expires_at IS NULL OR expires_at > $5)
 		ORDER BY scope, role, tenant, principal) e`,
@@ -343,7 +343,7 @@ func (a *Authorizer) Activate(ctx context.Context, s Subject, on Resource, act A
 		// change holds grants: a change ending a place or a membership holds every activation of the
 		// identities it ends them for, through a place this one rests on or not, as one that ended,
 		// and DeleteExpired one that ended.
-		if err := byIndexes(ctx, tx, stmt(nil, `SELECT FROM rbac_grants WHERE tenant = $1 AND principal = $2 AND scope = $3 AND role = $4
+		if err := a.byIndexes(ctx, tx, stmt(nil, `SELECT FROM rbac_grants WHERE tenant = $1 AND principal = $2 AND scope = $3 AND role = $4
 			AND source = 'activation' FOR UPDATE`, on.Tenant, s.Principal.key(), scope.Key(), act.Role)); err != nil {
 			return ChangeEvent{}, err
 		}
@@ -586,7 +586,7 @@ func (a *Authorizer) restingOn(ctx context.Context, tx pgx.Tx, tenant string, id
 		return resting{}, nil
 	}
 	var r resting
-	err := byIndexes(ctx, tx, a.restingOnStmt(&r, tenant, identities, groups, now))
+	err := a.byIndexes(ctx, tx, a.restingOnStmt(&r, tenant, identities, groups, now))
 	return r, err
 }
 
@@ -653,7 +653,7 @@ func (a *Authorizer) unrest(ctx context.Context, tx pgx.Tx, tenant string, actor
 	var to []time.Time
 	var id string
 	var until *time.Time
-	if err := byIndexes(ctx, tx, stmt(func(rows pgx.Rows) error {
+	if err := a.byIndexes(ctx, tx, stmt(func(rows pgx.Rows) error {
 		_, err := pgx.ForEachRow(rows, []any{&id, &until}, func() error {
 			if until == nil || !until.After(now) {
 				gone = append(gone, id)
@@ -673,7 +673,7 @@ func (a *Authorizer) unrest(ctx context.Context, tx pgx.Tx, tenant string, actor
 	if len(cut) > 0 {
 		stmts = append(stmts, stmt(collecting(&short, collectGrants), cutSQL, cut, to, actorKey(actor)))
 	}
-	if err := byIndexes(ctx, tx, stmts...); err != nil {
+	if err := a.byIndexes(ctx, tx, stmts...); err != nil {
 		return nil, nil, err
 	}
 	return short, ended, nil
