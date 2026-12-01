@@ -1843,7 +1843,9 @@ the package's uses foreign data, so none of the roles needs any.
   `rbac.ErrRollback` too, but those of the Authorizer an `AsOf` read is given, rather than read the
   past as the present, and a `Filter` condition but one that read built keeps no row there; that
   costs no round trip, as the statement each call sends first reads `rbac.as_of` too. `History`,
-  `Export`, `PruneHistory`, `Migrate` and another `AsOf` fail there too, though as other errors.
+  `Export`, `PruneHistory`, `Migrate` and another `AsOf` fail there too, though as other errors. A
+  call that sends no statement, as `Holding` where no label dimension is declared, `Conflicts`
+  where none is exclusive, or an `Apply` of no binding, reads nothing there, and answers as it would.
   `ValidateGrant`, the constraints and `Config.ResourceOf` are asked before a change's savepoint
   begins, so rows they leave open fail the change with nothing begun, as "conn busy"; `OnChange` is
   given the change's transaction, and `AsOf`'s read, and the hooks its calls ask, the read's.
