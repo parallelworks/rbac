@@ -6469,6 +6469,10 @@ func TestASavepointLeftStandingOnAHostsDBSaysToRollItBack(t *testing.T) {
 		{"a change whose release is refused", "release", func(a *rbac.Authorizer) error {
 			return a.Apply(ctx, owner, cluster, rbac.Change{Grant: []rbac.Binding{{Role: "cluster.login", Principal: u.Principal}}})
 		}},
+		// The savepoint refusing the isolation a read of one snapshot sets, which aborts it.
+		{"a read of one snapshot whose rollback is refused", "rollback", func(a *rbac.Authorizer) error {
+			return second(a.Explain(ctx, u, login, cluster))
+		}},
 		{"AsOf, whose rollback is refused", "rollback", func(a *rbac.Authorizer) error {
 			return a.AsOf(ctx, "t1", at, func(*rbac.Authorizer) error { return nil })
 		}},

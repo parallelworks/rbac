@@ -3372,7 +3372,9 @@ func isolated(ctx context.Context, db DB, level pgx.TxIsoLevel, mode pgx.TxAcces
 		}
 		return fn(tx)
 	})
-	if nested {
+	// Unless the savepoint the refusal aborted stands, as one whose rollback failed: the host's
+	// transaction then runs nothing more, and must be rolled back.
+	if nested && !errors.Is(err, ErrRollback) {
 		return true, nil
 	}
 	return false, err
