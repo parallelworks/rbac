@@ -437,6 +437,73 @@ func TestAFilterConditionOfNoTimeKeepsNoRowWhereAsOfsSettingsStand(t *testing.T)
 	}
 }
 
+// A Filter condition AsOf's read built, run once read returned, on the host's transaction or the
+// pool, read the tables as they are now by the time of the past, so kept what a grant that had
+// expired since gave, which a check refused. It keeps no row but where the read's settings stand.
+func TestAFilterConditionAsOfATimeKeepsNoRowOnceItsReadReturns(t *testing.T) {
+	h := setup(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	u := h.as(t, "u")
+	if _, err := h.pool.Exec(ctx, `CREATE TABLE clusters (tenant text NOT NULL, id text NOT NULL, path text[] NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.pool.Exec(ctx, `INSERT INTO clusters VALUES ('t1', 'c1', $1)`, h.path(t, cluster)); err != nil {
+		t.Fatal(err)
+	}
+	var expires time.Time
+	if err := h.pool.QueryRow(ctx, `INSERT INTO rbac_grants (tenant, scope_type, scope_id, principal_kind, principal_id, role, expires_at)
+		VALUES ('t1', 'cluster', 'c1', 'user', 'u', 'cluster.login', statement_timestamp() + interval '1 second')
+		RETURNING expires_at`).Scan(&expires); err != nil {
+		t.Fatal(err)
+	}
+	at := dbNow(t, h)
+	tx, err := h.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	kept := func(q interface {
+		Query(context.Context, string, ...any) (pgx.Rows, error)
+	}, pred rbac.Predicate,
+	) []string {
+		t.Helper()
+		rows, _ := q.Query(ctx, `SELECT id FROM clusters WHERE `+pred.SQL, pred.Args...)
+		ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ids
+	}
+	var built rbac.Predicate
+	if err := h.authz.WithTx(tx).AsOf(ctx, "t1", at, func(b *rbac.Authorizer) error {
+		var err error
+		if built, err = b.Filter(ctx, u, login, "t1", "cluster", rbac.Columns{Tenant: "tenant", Path: "path"}, 1); err != nil {
+			return err
+		}
+		if got := kept(tx, built); !slices.Equal(got, []string{"c1"}) {
+			t.Errorf("u's condition as of the time within the read kept %v", got)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Until the grant has expired by the database's clock, which a check decides by no earlier than.
+	if _, err := h.pool.Exec(ctx, `SELECT pg_sleep(extract(epoch FROM $1 - clock_timestamp()) + 0.1)`, expires); err != nil {
+		t.Fatal(err)
+	}
+	h.now = expires.Add(time.Minute)
+	if err := h.authz.Authorize(ctx, u, login, cluster); !errors.Is(err, rbac.ErrDenied) {
+		t.Fatalf("Authorize by an expired grant: %v", err)
+	}
+	if got := kept(tx, built); len(got) > 0 {
+		t.Errorf("u's condition as of the time on the host's transaction once the read returned kept %v", got)
+	}
+	if got := kept(h.pool, built); len(got) > 0 {
+		t.Errorf("u's condition as of the time on the pool kept %v", got)
+	}
+}
+
 // Planned for their arguments over history's views, statements as of a time cost past
 // jit_above_cost though they read little, and compiling one takes far longer than running it: a
 // read as of a time runs without JIT, and leaves the host its own setting, on its own transaction

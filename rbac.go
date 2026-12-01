@@ -1140,8 +1140,9 @@ type Authorizer struct {
 	cfg Config
 	// asOf is set on an Authorizer AsOf gave, which reads the past and changes nothing; history is
 	// then the table its views read, by its schema, and schema the package's, as the current one is
-	// the views'.
+	// the views'. asOfAt is the time it reads as of, as rbac.as_of holds it.
 	asOf    bool
+	asOfAt  string
 	history string
 	schema  string
 	roles   map[Role]RoleDefinition

@@ -33,9 +33,11 @@ import (
 // a busy pool, or one of a single connection, may never come: under AsOf, hooks query what they are
 // given.
 // A Filter condition reads as of the time only in a query on the transaction read runs in: under
-// WithTx, the host's, before read returns. One read didn't build keeps no row there. It refuses a
-// time earlier than the before of any PruneHistory that deleted records, as they can be versions
-// such a time would read, and fails once read returns if such a prune committed while it ran.
+// WithTx, the host's, before read returns. One read didn't build keeps no row there, and one it
+// built none elsewhere, as once read returns, where it would read the tables as they are now by a
+// time past. It refuses a time earlier than the before of any PruneHistory that deleted records, as
+// they can be versions such a time would read, and fails once read returns if such a prune
+// committed while it ran.
 //
 // WithTx on the Authorizer read is given returns it as it is, reading the past on its own
 // transaction.
@@ -514,7 +516,7 @@ func (a *Authorizer) readAsOf(ctx context.Context, tx pgx.Tx, tenant string, at 
 	}
 	tx = asOfTx{tx}
 	b := *a
-	b.db, b.asOf, b.history, b.schema = tx, true, historyTable(schema), schema
+	b.db, b.asOf, b.asOfAt, b.history, b.schema = tx, true, set.at, historyTable(schema), schema
 	b.cfg.Now = func() time.Time { return at }
 	// A change is refused before its transaction, so the host is never asked about one that can't
 	// be made.

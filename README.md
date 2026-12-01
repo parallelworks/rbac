@@ -180,7 +180,9 @@ condition's arguments, the subject's keys among them, which would then match non
 naming it, so the condition keeps no row there. Nor, but for one `AsOf`'s read built, does it keep
 any on a transaction `AsOf`'s settings stand in, within its read or where its savepoint was left
 standing (`rbac.ErrRollback`): history's views stand in for the tables there, so it would keep what
-a grant deleted since gave.
+a grant deleted since gave. And one `AsOf`'s read built keeps none but where that read's settings
+stand: run once the read returns, it would read the tables as they are now by a time past, keeping
+what a grant expired since gave.
 
 ## Policies
 

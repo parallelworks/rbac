@@ -1540,7 +1540,9 @@ flowchart TB
   setting planner settings that every read and change sends first (`settingBatch`) reads
   `rbac.as_of` too, in the same round trip, and every check, list, search and change but one on the
   transaction `AsOf`'s read runs in (`asOfTx`) refuses one where it is set (`settingsSet`), and a
-  `Filter` condition of no time keeps no row there, costing nothing measurable: 2,000 `Authorize`
+  `Filter` condition of no time keeps no row there, and one `AsOf`'s read built none but where
+  that read's `rbac.as_of` stands, as once it returns it would read the tables as they are now by a
+  time past, costing nothing measurable: 2,000 `Authorize`
   under `WithTx` took 547 to 588 µs each with it, and 562 to 588 µs without.
 - **Rows in one order.** Under its advisory locks, a change holds the rows it may wait for in one
   order of tables, each table's in its own order: eligibilities (by scope, principal and id), denies
