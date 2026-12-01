@@ -323,7 +323,7 @@ func noViews(ctx context.Context, q DB, schema string) error {
 		  coalesce((SELECT r.rolname::pg_catalog.text FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_roles r ON r.oid = p.proowner
 		    WHERE p.pronamespace = (SELECT here.oid FROM here) AND p.proname = 'rbac_as_of_views' AND p.pronargs = 0), ''),
 		  coalesce((SELECT v.nspname FROM v ORDER BY v.nspname, v.rolname LIMIT 1), ''), coalesce((SELECT v.rolname FROM v ORDER BY v.nspname, v.rolname LIMIT 1), ''),
-		  pg_catalog.to_regnamespace(pg_catalog.quote_ident($2 || '_as_of')) IS NOT NULL, pg_catalog.octet_length($2)`,
+		  pg_catalog.to_regnamespace(pg_catalog.quote_ident($2 OPERATOR(pg_catalog.||) '_as_of')) IS NOT NULL, pg_catalog.octet_length($2)`,
 		historyTable(schema), schema).Scan(&owner, &made, &in, &by, &standing, &bytes); err != nil {
 		return err
 	}

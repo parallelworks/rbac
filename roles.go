@@ -2154,7 +2154,7 @@ func forTenantAlone(types []string) bool {
 // tenantAloneSQL is SQL for whether a custom role's stored types, col, are the tenant's alone, of
 // which current reads a role giving label values or powers to release only where they are.
 func tenantAloneSQL(col string) string {
-	return fmt.Sprintf(`(%[1]s <@ ARRAY['%[2]s'] AND '%[2]s' = ANY(%[1]s))`, col, TenantScope)
+	return fmt.Sprintf(`(%[1]s OPERATOR(pg_catalog.<@) ARRAY['%[2]s'] AND '%[2]s' = ANY(%[1]s))`, col, TenantScope)
 }
 
 // customGives reports whether a custom role can give p on a resource type: only a permission

@@ -43,6 +43,9 @@ const (
 	containing = `CREATE FUNCTION %[1]s.containing(text[], text[]) RETURNS boolean IMMUTABLE LANGUAGE sql RETURN false;
 		CREATE OPERATOR %[1]s.@> (LEFTARG = text[], RIGHTARG = text[], FUNCTION = %[1]s.containing);
 		CREATE OPERATOR %[1]s.<@ (LEFTARG = text[], RIGHTARG = text[], FUNCTION = %[1]s.containing)`
+	// renaming has || of a name and text give pg_catalog, whatever they are.
+	renaming = `CREATE FUNCTION %[1]s.renaming(name, text) RETURNS text IMMUTABLE LANGUAGE sql RETURN 'pg_catalog';
+		CREATE OPERATOR %[1]s.|| (LEFTARG = name, RIGHTARG = text, FUNCTION = %[1]s.renaming)`
 	// unnesting has unnest of a text array give no element.
 	unnesting = `CREATE FUNCTION %[1]s.unnest(text[]) RETURNS SETOF text IMMUTABLE LANGUAGE sql AS 'SELECT NULL::text WHERE false'`
 	// zeroHash has hashtextextended of text and an integer seed give 0, whatever the text.
@@ -372,8 +375,8 @@ func TestSetMembershipsRemovesThePlacesOfOneThatHadNoMembershipWhateverTheSearch
 }
 
 // Whether a custom role gives a value of an exclusive dimension is read by pg_catalog's && of its
-// permissions and the values, so an overload of it a schema on the search_path holds can't let
-// someone hold two.
+// permissions and the values, and <@ of its types and the tenant's, so an overload of either a
+// schema on the search_path holds can't let someone hold two.
 func TestAnExclusiveValueACustomRoleGivesCountsWhateverTheSearchPathHolds(t *testing.T) {
 	h := labeled(t, banks)
 	ctx := t.Context()
@@ -385,10 +388,36 @@ func TestAnExclusiveValueACustomRoleGivesCountsWhateverTheSearchPathHolds(t *tes
 	if err := h.authz.SetRole(ctx, admin, "t1", r); err != nil {
 		t.Fatal(err)
 	}
-	for _, p := range overloaded(t, h, disjoint) {
+	for _, p := range overloaded(t, h, disjoint, containing) {
 		t.Run(p.name, func(t *testing.T) {
 			excluded(t, p.authz.Import(ctx, host, "t1", []rbac.Grant{grant(rbac.TenantRoot("t1"), r.ID, rbac.User, "ann")}))
 		})
+	}
+}
+
+// Where no views of history stand, AsOf says how to make them, by whether their schema stands,
+// which it names by pg_catalog's || of the package's schema, a name, and text: an overload of it a
+// schema on the search_path holds would run as whoever reads, and have it say another.
+func TestAsOfSaysHowToMakeItsViewsWhateverTheSearchPathHolds(t *testing.T) {
+	h := setup(t)
+	ctx := t.Context()
+	if _, err := h.pool.Exec(ctx, `DROP SCHEMA `+viewsOf(t, h)+` CASCADE`); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := h.pool.Exec(context.WithoutCancel(ctx), `SELECT rbac_as_of_views()`); err != nil {
+			t.Error(err)
+		}
+	})
+	read := func(*rbac.Authorizer) error { return nil }
+	want := h.authz.AsOf(ctx, "t1", time.Now(), read)
+	if !errors.Is(want, rbac.ErrInvalid) {
+		t.Fatalf("AsOf with no views: %v", want)
+	}
+	for _, p := range overloaded(t, h, renaming) {
+		if err := p.authz.AsOf(ctx, "t1", time.Now(), read); err == nil || err.Error() != want.Error() {
+			t.Errorf("on search_path %s, AsOf with no views: %v, not %v", p.name, err, want)
+		}
 	}
 }
 
