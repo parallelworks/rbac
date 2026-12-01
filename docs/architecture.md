@@ -1568,8 +1568,12 @@ flowchart TB
   goroutine beginning on it, and said its transaction stood; a savepoint's release refused aborts
   the host's transaction, so nothing in it can commit or be read. As a host may yet go on in that transaction, the statement
   setting planner settings that every read and change sends first (`settingBatch`) reads
-  `rbac.as_of` too, in the same round trip, and every check, list, search and change but one on the
-  transaction `AsOf`'s read runs in (`asOfTx`) refuses one where it is set (`settingsSet`), and a
+  `rbac.as_of` too, in the same round trip, and every check, list, search and change refuses one
+  where it is set (`settingsSet`), but those of the Authorizer `AsOf`'s read is given (`asOf`),
+  which pass that to the statements they send (`plannedStepsOf`, `plannedQueryOf`): decided by the
+  DB's type instead, every way a host's hook could make another Authorizer of the read's transaction
+  carried it, `New` of it, of a DB wrapping it or of a savepoint begun on it, and read the time's rows
+  by the present clock, allowing grants and label values revoked since; and a
   `Filter` condition of no time keeps no row there, and one `AsOf`'s read built none but where
   that read's `rbac.as_of` stands, as once it returns it would read the tables as they are now by a
   time past, costing nothing measurable: 2,000 `Authorize`

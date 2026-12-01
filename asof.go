@@ -47,7 +47,11 @@ import (
 // Authorizer, each on its own goroutine. Make read's calls on it, not on the Authorizer AsOf was
 // called on: one bound to a transaction, as WithTx's, runs in AsOf's savepoint until AsOf returns,
 // where it would read the past as the present, so it refuses that (ErrRollback), and one on a pool
-// reads the tables as they are now.
+// reads the tables as they are now. It is the Authorizer read is given that reads as of the time,
+// not the transaction: any other on that transaction refuses (ErrRollback), as one a hook makes of
+// the DB it is given, with WithTx or New, of a DB wrapping it, or of a savepoint begun on it, so a
+// hook calling back into the package can't read the past as the present. A hook's own queries of
+// the DB it is given read as of the time.
 //
 // Under WithTx, read and the hooks its calls ask must close every query's rows they open on the
 // transaction before read returns or panics: beside rows open, the savepoint can't roll back, and

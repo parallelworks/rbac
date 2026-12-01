@@ -1799,7 +1799,10 @@ the package's uses foreign data, so none of the roles needs any.
   its own goroutine, in a transaction of its own. Hooks may call back in, one call at a time, as
   from the call that asks them. Under `WithTx`, make `AsOf`'s read's calls on the Authorizer it is
   given: one on the Authorizer `AsOf` was called on runs in `AsOf`'s savepoint, where it would read
-  the past as the present, so it refuses it as `rbac.ErrRollback`.
+  the past as the present, so it refuses it as `rbac.ErrRollback`. Only the Authorizer `AsOf`'s
+  read is given reads as of the time: a hook's own queries of the DB it is given read so too, but an
+  Authorizer a hook makes of that DB, with `WithTx` or `rbac.New`, of a DB of its own wrapping it,
+  or of a savepoint it begins there, refuses as `rbac.ErrRollback`.
   On a DB of the host's own, it is as safe for concurrent use as that DB.
 - **Transactions:** a change runs in its own transaction at READ COMMITTED, or under `WithTx` in
   the host's, which must be READ COMMITTED too. A call PostgreSQL refuses for a race, as a
@@ -1846,8 +1849,9 @@ the package's uses foreign data, so none of the roles needs any.
   its text where it isn't an error, matches `rbac.ErrRollback`: close what the hook opened, roll the
   host's transaction back whatever else the error matches, and run it again from its start. Until it
   rolls back, every check, list, search and change on that transaction refuses it as
-  `rbac.ErrRollback` too, but those of the Authorizer an `AsOf` read is given, not one a hook given
-  the read's transaction makes of it with `WithTx`, rather than read the past as the present, and
+  `rbac.ErrRollback` too, but those of the Authorizer an `AsOf` read is given, however any other
+  was made (with `WithTx` or `rbac.New`, of the transaction, a DB wrapping it, or a savepoint of
+  it), rather than read the past as the present, and
   a `Filter` condition but one that read built keeps no row there; that costs no round trip, as
   the statement each call sends first reads `rbac.as_of` too. `History`,
   `Export`, `PruneHistory`, `Migrate` and another `AsOf` fail there too, though as other errors. A

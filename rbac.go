@@ -613,7 +613,9 @@ type Constraint struct {
 	// Deny may query the host's pool there too; but under AsOf, as under WithTx, q is a transaction
 	// that holds one of the pool's connections while Deny runs, so query q: a query of the pool
 	// waits for another connection, which on a busy pool may never come. Under AsOf, q reads as of
-	// its time, but a call on an Authorizer WithTx makes of it refuses as ErrRollback.
+	// its time to the host's own queries, but the package reads it so only for the Authorizer AsOf's
+	// read is given: a call on any other Authorizer of it refuses as ErrRollback, however it was made,
+	// with WithTx or New, of q, of a DB wrapping it, or of a savepoint begun on it.
 	Deny func(ctx context.Context, q DB, in ConstraintInput) (bool, error)
 }
 
@@ -805,9 +807,10 @@ var (
 	// transaction, so nothing in it can commit or be read, isn't matched: the call can't tell a
 	// savepoint there from a transaction of its own that refused commit, whose connection a pool may
 	// have handed to another goroutine by then. Until the host rolls back, a check, list, search or
-	// change on a transaction AsOf's savepoint left its settings in matches it too, but on the
-	// Authorizer AsOf's read is given, as one made within that read on another Authorizer of the
-	// transaction does, as one a hook makes of the transaction it is given with WithTx.
+	// change on a transaction AsOf's settings stand in matches it too, but on the Authorizer AsOf's
+	// read is given: on any other Authorizer, as one AsOf was called on, made within that read, or one
+	// a hook makes of the transaction it is given, with WithTx or New, of a DB wrapping it, or of a
+	// savepoint begun on it. Which may read as of a time is the Authorizer, not the DB it runs on.
 	ErrRollback = errors.New("rbac: the call's savepoint stands in the host's transaction, which must be rolled back")
 )
 
@@ -2002,8 +2005,8 @@ func settingsSet(br pgx.BatchResults, live bool) error {
 	return nil
 }
 
-// errReadingThePast refuses a call on a transaction AsOf's settings stand in, other than on the
-// Authorizer its read is given.
+// errReadingThePast refuses a call on a transaction AsOf's settings stand in, on any Authorizer but
+// the one its read is given, whatever DB it runs on.
 var errReadingThePast = fmt.Errorf("%w: the transaction reads as of a time, by an AsOf's settings: its savepoint was left standing, or the call was made within its read on an Authorizer other than the one the read is given", ErrRollback)
 
 // into is a read for planned of a statement that returns one row, as an aggregate does, scanning it
