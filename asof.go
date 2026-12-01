@@ -33,9 +33,9 @@ import (
 // a busy pool, or one of a single connection, may never come: under AsOf, hooks query what they are
 // given.
 // A Filter condition reads as of the time only in a query on the transaction read runs in: under
-// WithTx, the host's, before read returns. One read didn't build keeps no row there. It refuses a time earlier than the before of any
-// PruneHistory that deleted records, as they can be versions such a time would read, and fails
-// once read returns if such a prune committed while it ran.
+// WithTx, the host's, before read returns. One read didn't build keeps no row there. It refuses a
+// time earlier than the before of any PruneHistory that deleted records, as they can be versions
+// such a time would read, and fails once read returns if such a prune committed while it ran.
 //
 // WithTx on the Authorizer read is given returns it as it is, reading the past on its own
 // transaction.
