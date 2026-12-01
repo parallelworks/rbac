@@ -50,7 +50,8 @@ import (
 // Under WithTx, read and the hooks its calls ask must close every query's rows they open on the
 // transaction before read returns or panics: beside rows open, the savepoint can't roll back, and
 // stands with its settings in the host's transaction, so AsOf's error, or the error it panics with
-// again, matches ErrRollback, and every call on that transaction refuses it until it rolls back.
+// again, matches ErrRollback, and every check, list, search and change on that transaction refuses
+// it until it rolls back.
 //
 // It reads in one transaction, or a savepoint of the host's under WithTx, which it makes READ ONLY
 // and rolls back, even once ctx is done, with the schema of history's views that migrating makes

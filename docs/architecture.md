@@ -1533,11 +1533,11 @@ flowchart TB
   back, reads the connection once it fails (`stands`): still open, and in a transaction, it stands,
   and the call's error, or the error a panic through it panics with again, matches `ErrRollback`,
   which tells the host to roll back. As a host may yet go on in that transaction, the statement
-  setting planner settings that every read and change sends first (`settingBatch`) reads `rbac.as_of`
-  too, in the same round trip, and every call but one on the transaction `AsOf`'s read runs in
-  (`asOfTx`) refuses one where it is set (`settingsSet`), and a `Filter` condition of no time keeps
-  no row there, costing nothing measurable: 2,000
-  `Authorize` under `WithTx` took 547 to 588 µs each with it, and 562 to 588 µs without.
+  setting planner settings that every read and change sends first (`settingBatch`) reads
+  `rbac.as_of` too, in the same round trip, and every check, list, search and change but one on the
+  transaction `AsOf`'s read runs in (`asOfTx`) refuses one where it is set (`settingsSet`), and a
+  `Filter` condition of no time keeps no row there, costing nothing measurable: 2,000 `Authorize`
+  under `WithTx` took 547 to 588 µs each with it, and 562 to 588 µs without.
 - **Rows in one order.** Under its advisory locks, a change holds the rows it may wait for in one
   order of tables, each table's in its own order: eligibilities (by scope, principal and id), denies
   (by scope and id), memberships, places in groups (by group, principal and source), and grants (by

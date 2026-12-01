@@ -797,9 +797,12 @@ var (
 	// gives a savepoint of one, whose savepoint couldn't be rolled back or released, as where a hook,
 	// or AsOf's read, left a query's rows open on that transaction, beside which PostgreSQL's
 	// connection runs nothing else: what the call wrote or set there, a change its hook vetoed or
-	// AsOf's reading of the past too, stays in the host's transaction, so roll it back, whatever
-	// else the error matches, and close what the hook opened first. A panic through such a call is
-	// panicked again as an error joining the panic's value and one matching it.
+	// AsOf's reading of the past too, stays in the host's transaction, so roll it back, whatever else
+	// the error matches, and close what the hook opened first. A panic through such a call is panicked
+	// again as an error joining one matching it and the panic's value, or that value's text where it
+	// isn't an error. Until the host rolls back, a check, list, search or change on a transaction
+	// AsOf's savepoint left its settings in matches it too, but on the Authorizer AsOf's read is
+	// given, as one made within that read on another Authorizer of the transaction does.
 	ErrRollback = errors.New("rbac: the call's savepoint stands in the host's transaction, which must be rolled back")
 )
 
@@ -1383,9 +1386,9 @@ func vocabulary(declared []Permission, given map[Permission]bool, roleTypes map[
 //
 // A call that can't roll back or release its savepoint of tx, as where a hook or AsOf's read left a
 // query's rows open on it, beside which the connection runs nothing else, leaves tx holding what it
-// wrote and set there: it says so as ErrRollback, and every call on tx refuses it so until it rolls
-// back, as one that reads AsOf's settings left standing would read the past as the present. Close
-// what a hook opens, and roll tx back on ErrRollback.
+// wrote and set there: it says so as ErrRollback, and every check, list, search and change on tx
+// refuses it so until it rolls back, as one that reads AsOf's settings left standing would read the
+// past as the present. Close what a hook opens, and roll tx back on ErrRollback.
 //
 // The Authorizer it returns runs every call on tx, one connection, so it is for one goroutine at a
 // time, as tx is: calls on it from several at once aren't supported, and pgx may fail, race or
