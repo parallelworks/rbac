@@ -1921,7 +1921,7 @@ func settingBatch(live bool, settings []setting, stmts ...statement) *pgx.Batch 
 		values, names = append(values, s.name, s.value), append(names, s.name)
 	}
 	if live {
-		set = append([]string{`coalesce(pg_catalog.current_setting('rbac.as_of', true), '')`}, set...)
+		set = append(set, `coalesce(pg_catalog.current_setting('rbac.as_of', true), '')`)
 	}
 	b := &pgx.Batch{}
 	b.Queue(`SELECT `+strings.Join(set, ", "), values...)
@@ -1946,7 +1946,11 @@ func settingsSet(br pgx.BatchResults, live bool) error {
 	if err != nil {
 		return err
 	}
-	past := rows.Next() && len(rows.RawValues()[0]) > 0
+	past := false
+	if rows.Next() {
+		values := rows.RawValues()
+		past = len(values[len(values)-1]) > 0
+	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
 		return err
