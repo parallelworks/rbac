@@ -3372,7 +3372,9 @@ func isolated(ctx context.Context, db DB, level pgx.TxIsoLevel, mode pgx.TxAcces
 		}
 		return fn(tx)
 	})
-	if nested {
+	// Unless the savepoint the refusal aborted stands, as one whose rollback failed: the host's
+	// transaction then runs nothing more, and must be rolled back.
+	if nested && !errors.Is(err, ErrRollback) {
 		return true, nil
 	}
 	return false, err
@@ -3399,7 +3401,7 @@ func repeatableRead(ctx context.Context, db DB) (pgx.Tx, error) {
 		return tx, nil
 	}
 	if rerr := finish(ctx, tx.Rollback); rerr != nil || !isolationRefused(err) {
-		return nil, errors.Join(err, rerr)
+		return nil, errors.Join(err, ended(tx, rerr))
 	}
 	return db.Begin(ctx)
 }
@@ -3419,18 +3421,85 @@ func finish(ctx context.Context, f func(context.Context) error) error {
 // savepoint runs fn in a savepoint, which it releases or rolls back even once ctx is done: pgx
 // sends nothing on a done ctx, which would leave the savepoint open, and the host's transaction
 // holding what a failed change wrote and its context for history, to commit with its own writes.
-func savepoint(ctx context.Context, db DB, fn func(pgx.Tx) error) error {
+// One it can't end, as beside rows a hook left open, it says stands (stands), and panics again
+// so where fn panicked.
+func savepoint(ctx context.Context, db DB, fn func(pgx.Tx) error) (err error) {
 	tx, err := db.Begin(ctx)
 	if err != nil {
 		return err
 	}
-	// Bounded from when fn returns, or a change that took as long would leave it open. After the
-	// release, a no-op.
-	defer func() { _ = finish(ctx, tx.Rollback) }()
-	if err := fn(tx); err != nil {
-		return err
+	// Bounded from when fn returns, or a change that took as long would leave it open.
+	returned := false
+	defer func() {
+		if returned {
+			return
+		}
+		if stood := stands(tx, finish(ctx, tx.Rollback)); stood != nil {
+			if r := recover(); r != nil {
+				panic(panicked(r, stood))
+			}
+		}
+	}()
+	err = fn(tx)
+	returned = true
+	if err != nil {
+		return rollingBack(ctx, tx, err)
 	}
-	return finish(ctx, tx.Commit)
+	_, nested := db.(pgx.Tx)
+	return released(tx, finish(ctx, tx.Commit), nested)
+}
+
+// stands is end, the failure of tx's release or rollback, where it leaves tx standing, matching
+// ErrRollback; otherwise nil. pgx closes the connection of a transaction of its own whose end
+// failed, and the server rolls it back, as it does a transaction ended by its failed commit; but a
+// savepoint's connection it keeps, with the savepoint in the host's transaction, and all done and
+// set in it. pgx marks tx closed even so, so it can't be ended later.
+func stands(tx pgx.Tx, end error) error {
+	if end == nil {
+		return nil
+	}
+	if c := tx.Conn(); c != nil && (c.IsClosed() || c.PgConn().TxStatus() == 'I') {
+		return nil
+	}
+	return fmt.Errorf("%w: %w", ErrRollback, end)
+}
+
+// ended is end, tx's release or rollback's failure, matching ErrRollback where it stands.
+func ended(tx pgx.Tx, end error) error {
+	return cmp.Or(stands(tx, end), end)
+}
+
+// released is end, the failure of tx's commit or release, as ended says, but where tx isn't known
+// to be a savepoint of a transaction under way, nested, not read once PostgreSQL answered it: a
+// transaction of its own then ended, and a pool's Tx has handed its connection back to the pool,
+// where another goroutine can have begun on it already, so read there, a host's wrapper around a
+// pool raced it, and could say a transaction of that goroutine's stood. A savepoint's release
+// PostgreSQL refuses aborts its transaction, so nothing done in it can commit or be read.
+func released(tx pgx.Tx, end error, nested bool) error {
+	var pg *pgconn.PgError
+	if !nested && (errors.As(end, &pg) || errors.Is(end, pgx.ErrTxCommitRollback)) {
+		return end
+	}
+	return ended(tx, end)
+}
+
+// rollingBack rolls tx back once err, its call's, failed it, and returns err, joined with what
+// matches ErrRollback where tx stands; a rollback that failed otherwise ended it all the same.
+func rollingBack(ctx context.Context, tx pgx.Tx, err error) error {
+	if stood := stands(tx, finish(ctx, tx.Rollback)); stood != nil {
+		return errors.Join(err, stood)
+	}
+	return err
+}
+
+// panicked is what a call panics with again where it panicked with r and its savepoint stood: an
+// error joining r and stood, so a host recovering from it finds ErrRollback.
+func panicked(r any, stood error) error {
+	e, ok := r.(error)
+	if !ok {
+		e = fmt.Errorf("%v", r)
+	}
+	return errors.Join(e, stood)
 }
 
 // report hands a change to Config.OnChange in its transaction, unless it changed nothing.

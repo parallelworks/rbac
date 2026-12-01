@@ -247,6 +247,263 @@ func TestAsOfLeavesTheHostsTransactionAsItWas(t *testing.T) {
 	}
 }
 
+// Under WithTx, AsOf's read leaving a query's rows open on the host's transaction as it panics or
+// fails, or a constraint a check of the read asks leaving them open on AsOf's savepoint, has
+// PostgreSQL's connection refuse the savepoint's rollback: AsOf returned the read's error alone, or
+// on a panic nothing, and left the host's transaction reading the past by AsOf's settings, where a
+// check allowed what a grant deleted since gave. It says the host's transaction must be rolled
+// back (ErrRollback), panicking with it where the read panicked, and a call on that transaction
+// refuses it until it is.
+func TestAsOfWhoseReadLeavesRowsOpenOnTheHostsTransactionSaysToRollItBack(t *testing.T) {
+	failed := errors.New("read failed")
+	for _, mode := range []string{"panics", "fails", "a constraint"} {
+		t.Run(mode, func(t *testing.T) {
+			var rows pgx.Rows
+			open := func(ctx context.Context, q rbac.DB) error {
+				var err error
+				if rows, err = q.Query(ctx, `SELECT generate_series(1, 100000)`); err != nil {
+					return err
+				}
+				rows.Next()
+				return nil
+			}
+			asking := false
+			h := setup(t, func(c *rbac.Config) {
+				c.Constraints = []rbac.Constraint{{Name: "open", Deny: func(ctx context.Context, q rbac.DB, _ rbac.ConstraintInput) (bool, error) {
+					if !asking || rows != nil {
+						return false, nil
+					}
+					return false, open(ctx, q)
+				}}}
+			})
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+			u := h.as(t, "u")
+			h.seed(t, grant(cluster.Scope(), "cluster.login", rbac.User, "u"))
+			at := dbNow(t, h)
+			if _, err := h.pool.Exec(ctx, `DELETE FROM rbac_grants WHERE principal_id = 'u'`); err != nil {
+				t.Fatal(err)
+			}
+			tx, err := h.pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+			func() {
+				defer func() {
+					if r := recover(); r != nil {
+						err, _ = r.(error)
+						if !errors.Is(err, failed) {
+							t.Errorf("AsOf panicked with %v", r)
+						}
+					}
+				}()
+				err = h.authz.WithTx(tx).AsOf(ctx, "t1", at, func(b *rbac.Authorizer) error {
+					switch mode {
+					case "a constraint":
+						asking = true
+						return b.Authorize(ctx, u, login, cluster)
+					case "fails":
+						return cmp.Or(open(ctx, tx), failed)
+					}
+					if err := open(ctx, tx); err != nil {
+						return err
+					}
+					panic(failed)
+				})
+			}()
+			if rows == nil {
+				t.Fatal("no rows were left open")
+			}
+			rows.Close()
+			if !errors.Is(err, rbac.ErrRollback) || mode != "a constraint" && !errors.Is(err, failed) {
+				t.Errorf("AsOf with rows left open: %v", err)
+			}
+			// Until the host rolls back, a call on its transaction refuses it rather than read the
+			// past, where u's grant, deleted since, allowed.
+			if err := h.authz.WithTx(tx).Authorize(ctx, u, login, cluster); !errors.Is(err, rbac.ErrRollback) {
+				t.Errorf("Authorize on the host's transaction after AsOf: %v", err)
+			}
+			if grants, err := h.authz.WithTx(tx).Grants(ctx, "t1", rbac.GrantFilter{Principals: []rbac.Principal{u.Principal}}); !errors.Is(err, rbac.ErrRollback) {
+				t.Errorf("Grants on the host's transaction after AsOf = %+v, %v", grants, err)
+			}
+		})
+	}
+}
+
+// Within AsOf's read under WithTx, a call on another Authorizer bound to the host's transaction,
+// rather than the one read is given, read the past as the present, allowing what a grant deleted
+// since gave. It refuses it, as on a transaction AsOf's savepoint was left standing in.
+func TestACallWithinAsOfsReadOnAnotherAuthorizerOfTheHostsTransactionRefusesIt(t *testing.T) {
+	h := setup(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	u := h.as(t, "u")
+	h.seed(t, grant(cluster.Scope(), "cluster.login", rbac.User, "u"))
+	at := dbNow(t, h)
+	if _, err := h.pool.Exec(ctx, `DELETE FROM rbac_grants WHERE principal_id = 'u'`); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := h.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	if err := h.authz.WithTx(tx).AsOf(ctx, "t1", at, func(b *rbac.Authorizer) error {
+		if err := b.Authorize(ctx, u, login, cluster); err != nil {
+			t.Errorf("as of the time, on the Authorizer read is given: %v", err)
+		}
+		if err := h.authz.WithTx(tx).Authorize(ctx, u, login, cluster); !errors.Is(err, rbac.ErrRollback) {
+			t.Errorf("on another Authorizer of the host's transaction: %v", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.authz.WithTx(tx).Authorize(ctx, u, login, cluster); !errors.Is(err, rbac.ErrDenied) {
+		t.Errorf("once AsOf returns: %v", err)
+	}
+}
+
+// A Filter condition of no time, run on the host's transaction where AsOf's settings stand, within
+// its read or where its savepoint was left standing, read history's views as the tables, and kept
+// what a grant deleted since gave, as no call there may. It keeps no row there; one of the time,
+// within the read, keeps what the time's grants gave.
+func TestAFilterConditionOfNoTimeKeepsNoRowWhereAsOfsSettingsStand(t *testing.T) {
+	h := setup(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	u, v := h.as(t, "u"), h.as(t, "v")
+	h.seed(t, grant(cluster.Scope(), "cluster.login", rbac.User, "u"), grant(cluster.Scope(), "cluster.login", rbac.User, "v"))
+	if _, err := h.pool.Exec(ctx, `CREATE TABLE clusters (tenant text NOT NULL, id text NOT NULL, path text[] NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.pool.Exec(ctx, `INSERT INTO clusters VALUES ('t1', 'c1', $1)`, h.path(t, cluster)); err != nil {
+		t.Fatal(err)
+	}
+	filter := func(a *rbac.Authorizer, s rbac.Subject) rbac.Predicate {
+		t.Helper()
+		pred, err := a.Filter(ctx, s, login, "t1", "cluster", rbac.Columns{Tenant: "tenant", Path: "path"}, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return pred
+	}
+	ofU, ofV := filter(h.authz, u), filter(h.authz, v)
+	at := dbNow(t, h)
+	if _, err := h.pool.Exec(ctx, `DELETE FROM rbac_grants WHERE principal_id = 'u'`); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := h.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	kept := func(pred rbac.Predicate) []string {
+		t.Helper()
+		rows, _ := tx.Query(ctx, `SELECT id FROM clusters WHERE `+pred.SQL, pred.Args...)
+		ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ids
+	}
+	if got := kept(ofV); !slices.Equal(got, []string{"c1"}) {
+		t.Fatalf("v's condition on the host's transaction kept %v", got)
+	}
+	var rows pgx.Rows
+	err = h.authz.WithTx(tx).AsOf(ctx, "t1", at, func(b *rbac.Authorizer) error {
+		if got := kept(filter(b, u)); !slices.Equal(got, []string{"c1"}) {
+			t.Errorf("u's condition as of the time kept %v", got)
+		}
+		if got := kept(ofU); len(got) > 0 {
+			t.Errorf("u's condition of no time within AsOf's read kept %v", got)
+		}
+		var err error
+		if rows, err = tx.Query(ctx, `SELECT generate_series(1, 100000)`); err != nil {
+			return err
+		}
+		rows.Next()
+		return errors.New("read failed")
+	})
+	if rows != nil {
+		rows.Close()
+	}
+	if !errors.Is(err, rbac.ErrRollback) {
+		t.Fatalf("AsOf with rows left open: %v", err)
+	}
+	if got := kept(ofU); len(got) > 0 {
+		t.Errorf("u's condition of no time where AsOf's savepoint stands kept %v", got)
+	}
+}
+
+// A Filter condition AsOf's read built, run once read returned, on the host's transaction or the
+// pool, read the tables as they are now by the time of the past, so kept what a grant that had
+// expired since gave, which a check refused. It keeps no row but where the read's settings stand.
+func TestAFilterConditionAsOfATimeKeepsNoRowOnceItsReadReturns(t *testing.T) {
+	h := setup(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	u := h.as(t, "u")
+	if _, err := h.pool.Exec(ctx, `CREATE TABLE clusters (tenant text NOT NULL, id text NOT NULL, path text[] NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.pool.Exec(ctx, `INSERT INTO clusters VALUES ('t1', 'c1', $1)`, h.path(t, cluster)); err != nil {
+		t.Fatal(err)
+	}
+	var expires time.Time
+	if err := h.pool.QueryRow(ctx, `INSERT INTO rbac_grants (tenant, scope_type, scope_id, principal_kind, principal_id, role, expires_at)
+		VALUES ('t1', 'cluster', 'c1', 'user', 'u', 'cluster.login', statement_timestamp() + interval '1 second')
+		RETURNING expires_at`).Scan(&expires); err != nil {
+		t.Fatal(err)
+	}
+	at := dbNow(t, h)
+	tx, err := h.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	kept := func(q interface {
+		Query(context.Context, string, ...any) (pgx.Rows, error)
+	}, pred rbac.Predicate,
+	) []string {
+		t.Helper()
+		rows, _ := q.Query(ctx, `SELECT id FROM clusters WHERE `+pred.SQL, pred.Args...)
+		ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ids
+	}
+	var built rbac.Predicate
+	if err := h.authz.WithTx(tx).AsOf(ctx, "t1", at, func(b *rbac.Authorizer) error {
+		var err error
+		if built, err = b.Filter(ctx, u, login, "t1", "cluster", rbac.Columns{Tenant: "tenant", Path: "path"}, 1); err != nil {
+			return err
+		}
+		if got := kept(tx, built); !slices.Equal(got, []string{"c1"}) {
+			t.Errorf("u's condition as of the time within the read kept %v", got)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Until the grant has expired by the database's clock, which a check decides by no earlier than.
+	if _, err := h.pool.Exec(ctx, `SELECT pg_sleep(extract(epoch FROM $1 - clock_timestamp()) + 0.1)`, expires); err != nil {
+		t.Fatal(err)
+	}
+	h.now = expires.Add(time.Minute)
+	if err := h.authz.Authorize(ctx, u, login, cluster); !errors.Is(err, rbac.ErrDenied) {
+		t.Fatalf("Authorize by an expired grant: %v", err)
+	}
+	if got := kept(tx, built); len(got) > 0 {
+		t.Errorf("u's condition as of the time on the host's transaction once the read returned kept %v", got)
+	}
+	if got := kept(h.pool, built); len(got) > 0 {
+		t.Errorf("u's condition as of the time on the pool kept %v", got)
+	}
+}
+
 // Planned for their arguments over history's views, statements as of a time cost past
 // jit_above_cost though they read little, and compiling one takes far longer than running it: a
 // read as of a time runs without JIT, and leaves the host its own setting, on its own transaction

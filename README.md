@@ -177,7 +177,12 @@ other queries.
 Run it in a session whose client_encoding is UTF8, which pgx neither sets nor checks: a role's, the
 database's or the connection's settings can name another. In another, PostgreSQL converts the
 condition's arguments, the subject's keys among them, which would then match none of the denies
-naming it, so the condition keeps no row there.
+naming it, so the condition keeps no row there. Nor, but for one `AsOf`'s read built, does it keep
+any on a transaction `AsOf`'s settings stand in, within its read or where its savepoint was left
+standing (`rbac.ErrRollback`): history's views stand in for the tables there, so it would keep what
+a grant deleted since gave. And one `AsOf`'s read built keeps none but where that read's settings
+stand: run once the read returns, it would read the tables as they are now by a time past, keeping
+what a grant expired since gave.
 
 ## Policies
 
@@ -1787,7 +1792,8 @@ the package's uses foreign data, so none of the roles needs any.
   panic. For an access review in parallel, run several `AsOf` calls on a pool's Authorizer, each on
   its own goroutine, in a transaction of its own. Hooks may call back in, one call at a time, as
   from the call that asks them. Under `WithTx`, make `AsOf`'s read's calls on the Authorizer it is
-  given: one on the Authorizer `AsOf` was called on runs in `AsOf`'s savepoint, and reads the past.
+  given: one on the Authorizer `AsOf` was called on runs in `AsOf`'s savepoint, where it would read
+  the past as the present, so it refuses it as `rbac.ErrRollback`.
   On a DB of the host's own, it is as safe for concurrent use as that DB.
 - **Transactions:** a change runs in its own transaction at READ COMMITTED, or under `WithTx` in
   the host's, which must be READ COMMITTED too. A call PostgreSQL refuses for a race, as a
@@ -1823,6 +1829,26 @@ the package's uses foreign data, so none of the roles needs any.
   past 100 ms, failing with SQLSTATE 55P03, where its `lock_timeout` is longer; its own deferred
   triggers and constraints of statements after its last change to the tables fire before that
   event, and wait for a lock as long as its `lock_timeout` lets them: set one to bound them.
+- **Rows a hook leaves open:** a hook, and `AsOf`'s read, must close every query's rows (`pgx.Rows`)
+  it opens before it returns or panics: beside rows open, PostgreSQL's connection runs nothing else,
+  so the call can't roll back, or release, the savepoint it began. On a pool or a connection, pgx
+  then closes the connection, and the server rolls the transaction back. But under `WithTx`, or on a
+  DB whose `Begin` gives a savepoint of the host's transaction, the savepoint stands with all the
+  call wrote and set there: a change `OnChange` vetoed would commit with the host's transaction, and
+  `AsOf`'s settings would have every table read as of its time, READ ONLY. So the call's error, or
+  where the hook or the read panicked, the error it panics with again, joining the panic's value, or
+  its text where it isn't an error, matches `rbac.ErrRollback`: close what the hook opened, roll the
+  host's transaction back whatever else the error matches, and run it again from its start. Until it
+  rolls back, every check, list, search and change on that transaction refuses it as
+  `rbac.ErrRollback` too, but those of the Authorizer an `AsOf` read is given, rather than read the
+  past as the present, and a `Filter` condition but one that read built keeps no row there; that
+  costs no round trip, as the statement each call sends first reads `rbac.as_of` too. `History`,
+  `Export`, `PruneHistory`, `Migrate` and another `AsOf` fail there too, though as other errors. A
+  call that sends no statement, as `Holding` where no label dimension is declared, `Conflicts`
+  where none is exclusive, or an `Apply` of no binding, reads nothing there, and answers as it would.
+  `ValidateGrant`, the constraints and `Config.ResourceOf` are asked before a change's savepoint
+  begins, so rows they leave open fail the change with nothing begun, as "conn busy"; `OnChange` is
+  given the change's transaction, and `AsOf`'s read, and the hooks its calls ask, the read's.
 - **What the host passes:** a check reads grants, memberships and groups as they are; only
   conditions, compiled or found not to compile, are cached. Read a resource's ancestors and
   attributes from where they are stored, never from request input, no earlier than the content

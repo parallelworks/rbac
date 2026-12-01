@@ -1344,7 +1344,9 @@ flowchart LR
   0), as the denies naming the subject are found through GIN indexes, which then return part of
   them, and the package doesn't set the host's session: a test of no row, which the plan makes once.
   Nor where its client_encoding isn't UTF8, in which PostgreSQL converts the condition's arguments,
-  the subject's keys among them, which would then match none of the denies naming it. It keeps only the rows whose own key is of the listed type, as a grant on a container
+  the subject's keys among them, which would then match none of the denies naming it. Nor, but for
+  one built in `AsOf`'s read, where `AsOf`'s settings stand in the transaction (`rbac.as_of`), as
+  history's views then stand in for the tables. It keeps only the rows whose own key is of the listed type, as a grant on a container
   reaches every row under it, of any type, so one table can hold several. The planner has no
   statistics of a path's first key and counts a test of it alone as keeping one row in 200, which
   would turn a sorted page of a table of one type, whose condition no index serves, into a read and
@@ -1519,6 +1521,29 @@ flowchart TB
   the two, and the call runs on the host's transaction, as under `WithTx`; setting the one level
   alone, a savepoint of a transaction at it passed for a transaction of its own, and `Migrate`
   bounded its waits there and left them so in the host's transaction.
+- **A savepoint that can't end.** Beside a query's rows left open, as by a hook returning early or
+  panicking, or `AsOf`'s read, the connection runs nothing else, so pgx refuses the release or
+  rollback of a savepoint the call began; it marks the savepoint ended all the same, so nothing can
+  end it later. A transaction of the call's own whose end fails, pgx closes the connection of, and
+  the server rolls back; but a savepoint of the host's stands with all the call did there, and the
+  call ignored that: a change `OnChange` vetoed committed with the host's transaction, and `AsOf`
+  left its settings, so checks on that transaction read every table as of its time and allowed what
+  a grant deleted since gave. Every end of a savepoint, a change's (`savepoint`), a read's on a DB
+  sending no batch (`plannedQuery`, `plannedSteps`), `AsOf`'s and the one `repeatableRead` rolls
+  back, reads the connection once it fails (`stands`): still open, and in a transaction, it stands,
+  and the call's error, or the error a panic through it panics with again, matches `ErrRollback`,
+  which tells the host to roll back. But a commit or release PostgreSQL refused, of what isn't known
+  to be a savepoint, as on a host's wrapper around a pool, isn't read (`released`): a transaction of
+  its own then ended, and a pool's `Tx` has handed its connection back, so the read raced another
+  goroutine beginning on it, and said its transaction stood; a savepoint's release refused aborts
+  the host's transaction, so nothing in it can commit or be read. As a host may yet go on in that transaction, the statement
+  setting planner settings that every read and change sends first (`settingBatch`) reads
+  `rbac.as_of` too, in the same round trip, and every check, list, search and change but one on the
+  transaction `AsOf`'s read runs in (`asOfTx`) refuses one where it is set (`settingsSet`), and a
+  `Filter` condition of no time keeps no row there, and one `AsOf`'s read built none but where
+  that read's `rbac.as_of` stands, as once it returns it would read the tables as they are now by a
+  time past, costing nothing measurable: 2,000 `Authorize`
+  under `WithTx` took 547 to 588 µs each with it, and 562 to 588 µs without.
 - **Rows in one order.** Under its advisory locks, a change holds the rows it may wait for in one
   order of tables, each table's in its own order: eligibilities (by scope, principal and id), denies
   (by scope and id), memberships, places in groups (by group, principal and source), and grants (by

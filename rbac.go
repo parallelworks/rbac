@@ -793,6 +793,21 @@ var (
 	// removing a member of a group with access on it or deleting a role granted on it, reads it as
 	// unlabeled. Any other error fails the change.
 	ErrNotFound = errors.New("rbac: not found")
+	// ErrRollback is matched by a call on a host's transaction, under WithTx or on a DB whose Begin
+	// gives a savepoint of one, whose savepoint couldn't be rolled back or released, as where a hook,
+	// or AsOf's read, left a query's rows open on that transaction, beside which PostgreSQL's
+	// connection runs nothing else: what the call wrote or set there, a change its hook vetoed or
+	// AsOf's reading of the past too, stays in the host's transaction, so roll it back, whatever else
+	// the error matches, and close what the hook opened first. A panic through such a call is panicked
+	// again as an error joining one matching it and the panic's value, or that value's text where it
+	// isn't an error. A release PostgreSQL refused on such a DB but a pgx.Tx, which aborts the host's
+	// transaction, so nothing in it can commit or be read, isn't matched: the call can't tell a
+	// savepoint there from a transaction of its own that refused commit, whose connection a pool may
+	// have handed to another goroutine by then. Until the host rolls back, a check, list, search or
+	// change on a transaction AsOf's savepoint left its settings in matches it too, but on the
+	// Authorizer AsOf's read is given, as one made within that read on another Authorizer of the
+	// transaction does.
+	ErrRollback = errors.New("rbac: the call's savepoint stands in the host's transaction, which must be rolled back")
 )
 
 // conflicted makes PostgreSQL's refusals for a race match ErrConflict, keeping the error: a
@@ -1078,11 +1093,13 @@ type Config struct {
 	// reach, the tenant and its groups among them: New refuses them without it, as invalid.
 	Labels []LabelDimension
 	// OnChange runs in the transaction of every change but DeleteExpired, whose grants already
-	// gave nothing, once the change is written; an error rolls the change back. History records
-	// what it writes as the host's, not as the change's. It is told what the change wrote, not
-	// given copies as a hook is (ConstraintInput): the times its event holds are as PostgreSQL
-	// returns them, in the zone the connection reads them in, as Grants returns them, none in a
-	// zone the host passed. A delete's event holds every row it removes, in memory at once: for a
+	// gave nothing, once the change is written; an error rolls the change back. It must close every
+	// query's rows it opens on tx before it returns: beside rows open, the change's savepoint of a
+	// host's transaction (WithTx) can't roll back, or be released, and stands with the change in
+	// it, which the call then says as ErrRollback. History records what it writes as the host's,
+	// not as the change's. It is told what the change wrote, not given copies as a hook is
+	// (ConstraintInput): the times its event holds are as PostgreSQL returns them, in the zone the
+	// connection reads them in, as Grants returns them, none in a zone the host passed. A delete's event holds every row it removes, in memory at once: for a
 	// tenant of millions of rows, remove them a part at a time first, its resources' grants with
 	// DeleteScopes, a batch of scopes at a time, and its identities' memberships, places in groups
 	// and grants on the tenant with DeletePrincipal.
@@ -1123,8 +1140,9 @@ type Authorizer struct {
 	cfg Config
 	// asOf is set on an Authorizer AsOf gave, which reads the past and changes nothing; history is
 	// then the table its views read, by its schema, and schema the package's, as the current one is
-	// the views'.
+	// the views'. asOfAt is the time it reads as of, as rbac.as_of holds it.
 	asOf    bool
+	asOfAt  string
 	history string
 	schema  string
 	roles   map[Role]RoleDefinition
@@ -1370,6 +1388,12 @@ func vocabulary(declared []Permission, given map[Permission]bool, roleTypes map[
 // on tx at its isolation: at READ COMMITTED each reads a snapshot of its own, so a change committing
 // between them can mix two states, as can AsOf's read, in a savepoint of tx, of a time not yet final
 // (AsOf).
+//
+// A call that can't roll back or release its savepoint of tx, as where a hook or AsOf's read left a
+// query's rows open on it, beside which the connection runs nothing else, leaves tx holding what it
+// wrote and set there: it says so as ErrRollback, and every check, list, search and change on tx
+// refuses it so until it rolls back, as one that reads AsOf's settings left standing would read the
+// past as the present. Close what a hook opens, and roll tx back on ErrRollback.
 //
 // The Authorizer it returns runs every call on tx, one connection, so it is for one goroutine at a
 // time, as tx is: calls on it from several at once aren't supported, and pgx may fail, race or
@@ -1715,18 +1739,17 @@ func plannedQuery(ctx context.Context, q DB, settings []setting, sql string, arg
 		}
 		rows, err := plannedQuery(ctx, tx, settings, sql, args...)
 		if err != nil {
-			_ = finish(ctx, tx.Rollback)
-			return nil, err
+			return nil, rollingBack(ctx, tx, err)
 		}
 		return &plannedRows{Rows: rows, end: func(err error) error {
 			if err != nil {
-				_ = finish(ctx, tx.Rollback)
-				return err
+				return rollingBack(ctx, tx, err)
 			}
-			return finish(ctx, tx.Commit)
+			return released(tx, finish(ctx, tx.Commit), false)
 		}}, nil
 	}
-	br := batcher.SendBatch(ctx, settingBatch(settings, stmt(nil, sql, args...)))
+	_, past := q.(asOfTx)
+	br := batcher.SendBatch(ctx, settingBatch(!past, settings, stmt(nil, sql, args...)))
 	// The first error the batch meets is the one returned, as closing it meets it again.
 	closing := func(err error) error {
 		if cerr := br.Close(); err == nil {
@@ -1734,7 +1757,7 @@ func plannedQuery(ctx context.Context, q DB, settings []setting, sql string, arg
 		}
 		return err
 	}
-	if _, err := br.Exec(); err != nil {
+	if err := settingsSet(br, !past); err != nil {
 		return nil, closing(err)
 	}
 	rows, err := br.Query()
@@ -1854,7 +1877,8 @@ func plannedSteps(ctx context.Context, q DB, settings []setting, stmts ...statem
 	if !ok {
 		return savepoint(ctx, q, func(tx pgx.Tx) error { return plannedSteps(ctx, tx, settings, stmts...) })
 	}
-	br := batcher.SendBatch(ctx, settingBatch(settings, stmts...))
+	_, past := q.(asOfTx)
+	br := batcher.SendBatch(ctx, settingBatch(!past, settings, stmts...))
 	var rows pgx.Rows
 	defer func() {
 		if rows != nil {
@@ -1864,7 +1888,7 @@ func plannedSteps(ctx context.Context, q DB, settings []setting, stmts ...statem
 			err = cerr
 		}
 	}()
-	if _, err := br.Exec(); err != nil {
+	if err := settingsSet(br, !past); err != nil {
 		return err
 	}
 	for _, s := range stmts {
@@ -1895,7 +1919,7 @@ var unconverted = setting{"client_encoding", "UTF8"}
 
 // settingBatch is a batch setting settings, exactly and unconverted, keeping each one's value in a
 // variable of the package's own, running stmts, and putting each back.
-func settingBatch(settings []setting, stmts ...statement) *pgx.Batch {
+func settingBatch(live bool, settings []setting, stmts ...statement) *pgx.Batch {
 	settings = append(slices.Clone(settings), exactly, unconverted)
 	set, put, names := make([]string, len(settings)), make([]string, len(settings)), make([]any, 0, len(settings))
 	values := make([]any, 0, 2*len(settings))
@@ -1904,6 +1928,9 @@ func settingBatch(settings []setting, stmts ...statement) *pgx.Batch {
 		put[i] = fmt.Sprintf("set_config($%d, current_setting('rbac.' || $%[1]d), true)", i+1)
 		values, names = append(values, s.name, s.value), append(names, s.name)
 	}
+	if live {
+		set = append(set, `coalesce(pg_catalog.current_setting('rbac.as_of', true), '')`)
+	}
 	b := &pgx.Batch{}
 	b.Queue(`SELECT `+strings.Join(set, ", "), values...)
 	for _, s := range stmts {
@@ -1911,6 +1938,51 @@ func settingBatch(settings []setting, stmts ...statement) *pgx.Batch {
 	}
 	b.Queue(`SELECT `+strings.Join(put, ", "), names...)
 	return b
+}
+
+// settingsSet reads the first statement of a batch settingBatch made, which for a live call reads
+// too whether the transaction reads as of a time: AsOf's savepoint left standing beside rows a hook
+// or its read left open, which AsOf says (ErrRollback), keeps its settings, and every table is then
+// read as it was, a grant deleted since allowing as before. So a call that isn't AsOf's refuses that
+// transaction, in the statement it sends first anyway, rather than read the past as the present.
+func settingsSet(br pgx.BatchResults, live bool) error {
+	if !live {
+		_, err := br.Exec()
+		return err
+	}
+	rows, err := br.Query()
+	if err != nil {
+		return err
+	}
+	past := false
+	if rows.Next() {
+		values := rows.RawValues()
+		past = len(values[len(values)-1]) > 0
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if past {
+		return errReadingThePast
+	}
+	return nil
+}
+
+// errReadingThePast refuses a call on a transaction AsOf's settings stand in, other than on the
+// Authorizer its read is given.
+var errReadingThePast = fmt.Errorf("%w: the transaction reads as of a time, by an AsOf's settings: its savepoint was left standing, or the call was made within its read on an Authorizer other than the one the read is given", ErrRollback)
+
+// asOfTx is the transaction AsOf's read runs in, which, unlike any other, may read as of a time
+// (settingsSet). What it begins does too.
+type asOfTx struct{ pgx.Tx }
+
+func (t asOfTx) Begin(ctx context.Context) (pgx.Tx, error) {
+	tx, err := t.Tx.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return asOfTx{tx}, nil
 }
 
 // into is a read for planned of a statement that returns one row, as an aggregate does, scanning it

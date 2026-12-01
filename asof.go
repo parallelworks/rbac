@@ -33,9 +33,11 @@ import (
 // a busy pool, or one of a single connection, may never come: under AsOf, hooks query what they are
 // given.
 // A Filter condition reads as of the time only in a query on the transaction read runs in: under
-// WithTx, the host's, before read returns. It refuses a time earlier than the before of any
-// PruneHistory that deleted records, as they can be versions such a time would read, and fails
-// once read returns if such a prune committed while it ran.
+// WithTx, the host's, before read returns. One read didn't build keeps no row there, and one it
+// built none elsewhere, as once read returns, where it would read the tables as they are now by a
+// time past. It refuses a time earlier than the before of any PruneHistory that deleted records, as
+// they can be versions such a time would read, and fails once read returns if such a prune
+// committed while it ran.
 //
 // WithTx on the Authorizer read is given returns it as it is, reading the past on its own
 // transaction.
@@ -44,7 +46,14 @@ import (
 // for one goroutine at a time: for an access review in parallel, run several AsOf calls on a pool's
 // Authorizer, each on its own goroutine. Make read's calls on it, not on the Authorizer AsOf was
 // called on: one bound to a transaction, as WithTx's, runs in AsOf's savepoint until AsOf returns,
-// and so reads the past, and one on a pool reads the tables as they are now.
+// where it would read the past as the present, so it refuses that (ErrRollback), and one on a pool
+// reads the tables as they are now.
+//
+// Under WithTx, read and the hooks its calls ask must close every query's rows they open on the
+// transaction before read returns or panics: beside rows open, the savepoint can't roll back, and
+// stands with its settings in the host's transaction, so AsOf's error, or the error it panics with
+// again, matches ErrRollback, and every check, list, search and change on that transaction refuses
+// it until it rolls back.
 //
 // It reads in one transaction, or a savepoint of the host's under WithTx, which it makes READ ONLY
 // and rolls back, even once ctx is done, with the schema of history's views that migrating makes
@@ -122,11 +131,21 @@ func (a *Authorizer) AsOf(ctx context.Context, tenant string, at time.Time, read
 		return err
 	}
 	// Once ctx is done, a rollback on it isn't sent: a savepoint of the host's left standing keeps
-	// its settings in its transaction, which then reads the past, and can't write.
+	// its settings in its transaction, which then reads the past, and can't write. One that can't
+	// roll back, as beside rows read left open on the host's transaction, it says stands
+	// (stands), and so where read panicked; and every other call refuses that transaction until the
+	// host rolls it back (settingsSet).
 	var stood standIns
+	returned := false
 	defer func() {
-		if rerr := finish(ctx, tx.Rollback); rerr != nil {
-			err = errors.Join(err, rerr)
+		rerr := finish(ctx, tx.Rollback)
+		if left := stands(tx, rerr); left != nil && !returned {
+			if r := recover(); r != nil {
+				panic(panicked(r, left))
+			}
+		}
+		if rerr != nil {
+			err = errors.Join(err, ended(tx, rerr))
 		} else if err == nil && !host && stood.views != "" {
 			err = finish(ctx, func(c context.Context) error { return a.stoodBy(c, stood) })
 		}
@@ -134,9 +153,11 @@ func (a *Authorizer) AsOf(ctx context.Context, tenant string, at time.Time, read
 	// Its reads of history's views run outside a batch (readIndexed); rolled back, the transaction
 	// or savepoint puts the session's client_encoding back.
 	if _, err = inUTF8(ctx, tx); err != nil {
+		returned = true
 		return err
 	}
 	stood, err = a.readAsOf(ctx, tx, tenant, at, read, host)
+	returned = true
 	return err
 }
 
@@ -493,8 +514,9 @@ func (a *Authorizer) readAsOf(ctx context.Context, tx pgx.Tx, tenant string, at 
 	if _, err := tx.Exec(ctx, `DISCARD PLANS`); err != nil {
 		return standIns{}, err
 	}
+	tx = asOfTx{tx}
 	b := *a
-	b.db, b.asOf, b.history, b.schema = tx, true, historyTable(schema), schema
+	b.db, b.asOf, b.asOfAt, b.history, b.schema = tx, true, set.at, historyTable(schema), schema
 	b.cfg.Now = func() time.Time { return at }
 	// A change is refused before its transaction, so the host is never asked about one that can't
 	// be made.
