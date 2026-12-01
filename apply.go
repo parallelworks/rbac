@@ -1889,22 +1889,28 @@ func (a *Authorizer) authoritiesIn(ctx context.Context, q DB, actor Subject, ten
 		baseAt, ownAt []int
 	}
 	full, splits := make([]string, len(on)), make([][]splitAt, len(on))
+	// A scope holding the same grants as another shares them all, so it isn't split, nor is what it
+	// would split on found: split, a change to members reaching 1,000 clusters of one workspace where
+	// the actor held a grant took 8% longer, and finding for each what it would split on, 11%.
+	whole := map[string]int{}
+	for i := range on {
+		full[i] = positionsKey(heldAt[i])
+		whole[full[i]]++
+	}
 	// Only where several scopes would find those above them apart, each holding no more below them:
 	// for one, or one holding most of its grants below them, it costs more than it saves, and a
 	// change to members reaching a cluster where the actor held 300 grants took 4% longer.
 	splitting := map[string]int{}
 	for i := range on {
-		full[i] = positionsKey(heldAt[i])
-		depth := map[string]int{}
-		for d, k := range paths[i] {
-			depth[k] = d
+		if whole[full[i]] > 1 {
+			continue
 		}
 		// Each depth adding grants below it, nearest first.
 		for d := 1; d < len(paths[i]); d++ {
 			var own, base, above []int
 			adds := false
 			for j, k := range heldAt[i] {
-				if at := depth[held[k].scope]; at < d {
+				if at := slices.Index(paths[i], held[k].scope); at < d {
 					own, adds = append(own, j), adds || at == d-1
 				} else {
 					base, above = append(base, j), append(above, k)
@@ -1921,18 +1927,9 @@ func (a *Authorizer) authoritiesIn(ctx context.Context, q DB, actor Subject, ten
 		}
 	}
 	// Each scope splits at the nearest depth whose grants above it another scope splits on too, and
-	// only where one still does once each has chosen; not one holding the same grants as another,
-	// which shares them all: split, every cluster of a workspace where the actor held a grant read
-	// it apart, and a change to members reaching 1,000 took 15% longer.
-	whole := map[string]int{}
-	for i := range on {
-		whole[full[i]]++
-	}
+	// only where one still does once each has chosen.
 	chosen, sharing := make([]*splitAt, len(on)), map[string]int{}
 	for i := range on {
-		if whole[full[i]] > 1 {
-			continue
-		}
 		for n := range splits[i] {
 			if sp := &splits[i][n]; splitting[sp.key] > 1 {
 				chosen[i] = sp
