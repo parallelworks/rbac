@@ -286,7 +286,7 @@ func (a *Authorizer) stand(ctx context.Context, q DB, tenant string, principals 
 	s.by = map[string][]string{}
 	var root string
 	var members []string
-	err := byIndexes(ctx, q, stmt(func(rows pgx.Rows) error {
+	err := a.byIndexes(ctx, q, stmt(func(rows pgx.Rows) error {
 		_, err := pgx.ForEachRow(rows, []any{&root, &members}, func() error {
 			s.by[root] = members
 			return nil
@@ -3981,7 +3981,7 @@ func (a *Authorizer) conditionsIn(ctx context.Context, tx pgx.Tx, tenant string,
 	// a group on the scope was read from the table, and with sequential scans on, a plan by
 	// statistics from before the scope's grants grew, or made while the table was small, read every
 	// grant in the table.
-	err := planned(ctx, tx, seeking, scan, `
+	err := a.planned(ctx, tx, seeking, scan, `
 		SELECT b.scope, b.principal, b.source, g.condition, array_agg(DISTINCT g.role)
 		FROM unnest($2::text[], $3::text[], $4::text[]) AS b(scope, principal, source)
 		CROSS JOIN LATERAL (
@@ -4117,7 +4117,7 @@ func (a *Authorizer) revoke(ctx context.Context, tx pgx.Tx, tenant string, scope
 		return nil, nil
 	}
 	var revoked []Grant
-	err := byIndexes(ctx, tx, stmt(collecting(&revoked, collectGrants), revoking, revokeArgs(tenant, scope, bindings, kept)...))
+	err := a.byIndexes(ctx, tx, stmt(collecting(&revoked, collectGrants), revoking, revokeArgs(tenant, scope, bindings, kept)...))
 	return revoked, err
 }
 
@@ -4366,7 +4366,7 @@ func (a *Authorizer) DeleteGrants(ctx context.Context, actor Principal, tenant s
 		for i, s := range scopes {
 			stmts[i] = stmt(collecting(&revoked[i], collectGrants), revoking, revokeArgs(tenant, s, byScope[s], nil)...)
 		}
-		if err := byIndexes(ctx, tx, stmts...); err != nil {
+		if err := a.byIndexes(ctx, tx, stmts...); err != nil {
 			return ChangeEvent{}, err
 		}
 		return ChangeEvent{Revoked: slices.Concat(revoked...)}, nil
@@ -4497,7 +4497,7 @@ func (a *Authorizer) DeletePrincipalEverywhere(ctx context.Context, actor, p Pri
 			// each table was read through a whole index, in its order. In one statement, so the tenants
 			// are of one moment: read apart, a change between the reads naming it where it stopped
 			// approving had that tenant found by neither, and its grant there kept.
-			rows, err := queryByIndexes(ctx, tx, `SELECT tenant FROM rbac_grants WHERE principal = $1
+			rows, err := a.queryByIndexes(ctx, tx, `SELECT tenant FROM rbac_grants WHERE principal = $1
 				UNION SELECT tenant FROM rbac_eligibilities WHERE principal = $1
 				UNION SELECT tenant FROM rbac_memberships WHERE principal = $1
 				UNION (SELECT tenant FROM rbac_members WHERE principal = ANY(ARRAY[$1::text]) ORDER BY principal, tenant)
@@ -4692,7 +4692,7 @@ func (a *Authorizer) deleteIn(ctx context.Context, tx pgx.Tx, tenant string, act
 		first = append(first, removing(a, "rbac_memberships", membershipColumns, collectMemberships, &e.EndedMemberships, "tenant = $1 AND "+del.members,
 			slices.Concat([]any{tenant}, args)...))
 	}
-	if err := byIndexes(ctx, tx, first...); err != nil {
+	if err := a.byIndexes(ctx, tx, first...); err != nil {
 		return ChangeEvent{}, err
 	}
 	var r resting
@@ -4729,7 +4729,7 @@ func (a *Authorizer) deleteIn(ctx context.Context, tx pgx.Tx, tenant string, act
 	}
 	granted, grantedArgs := picked("rbac_grants", "id", bindingOrder, del.where)
 	then = append(then, removing(a, "rbac_grants", grantColumns, collectGrants, &e.Revoked, granted, grantedArgs...))
-	if err := byIndexes(ctx, tx, then...); err != nil {
+	if err := a.byIndexes(ctx, tx, then...); err != nil {
 		return ChangeEvent{}, err
 	}
 	e.Ineligible = slices.Concat(ineligible, unapproved)
@@ -4884,7 +4884,7 @@ func (a *Authorizer) deleteExpired(ctx context.Context) (int64, error) {
 	}
 	statement := func(sql string) func(pgx.Tx) (int64, int64, error) {
 		return func(tx pgx.Tx) (n, all int64, err error) {
-			err = byIndexes(ctx, tx, stmt(into(&n, &all), sql, now, expiryBatch))
+			err = a.byIndexes(ctx, tx, stmt(into(&n, &all), sql, now, expiryBatch))
 			return n, all, err
 		}
 	}

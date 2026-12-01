@@ -362,11 +362,12 @@ func noViews(ctx context.Context, q DB, schema string) error {
 // catalog as it is (stoodBy). A view dropped, or the schema left off the search_path, kept refuses.
 // In a batch (planned), which reads the names in UTF8 whatever the session's client_encoding: on
 // AsOf's DB, after its transaction, a session in another would compare a name that isn't ASCII
-// converted, find no such schema, and refuse every read.
+// converted, find no such schema, and refuse every read. As AsOf's own, within its read's settings
+// too, it reads as of the time (plannedStepsOf), though it reads only the catalog.
 func (s standIns) stand(ctx context.Context, q DB) error {
 	var refused bool
-	if err := planned(ctx, q, nil, into(&refused), `SELECT coalesce((SELECT `+planted("n", "(SELECT h.oid FROM pg_catalog.pg_namespace h WHERE h.nspname = $2)")+`
-		FROM pg_catalog.pg_namespace n WHERE n.oid = $1), true)`, s.id, s.schema); err != nil {
+	if err := plannedStepsOf(ctx, true, q, nil, stmt(into(&refused), `SELECT coalesce((SELECT `+planted("n", "(SELECT h.oid FROM pg_catalog.pg_namespace h WHERE h.nspname = $2)")+`
+		FROM pg_catalog.pg_namespace n WHERE n.oid = $1), true)`, s.id, s.schema)); err != nil {
 		return err
 	}
 	if refused {
@@ -514,7 +515,6 @@ func (a *Authorizer) readAsOf(ctx context.Context, tx pgx.Tx, tenant string, at 
 	if _, err := tx.Exec(ctx, `DISCARD PLANS`); err != nil {
 		return standIns{}, err
 	}
-	tx = asOfTx{tx}
 	b := *a
 	b.db, b.asOf, b.asOfAt, b.history, b.schema = tx, true, set.at, historyTable(schema), schema
 	b.cfg.Now = func() time.Time { return at }

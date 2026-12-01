@@ -919,7 +919,7 @@ func (a *Authorizer) valuesOfAll(ctx context.Context, q DB, tenant string, ident
 	}
 	// Each identity's keys cost the planner as a walk of many groups, which across many identities is
 	// past JIT's thresholds.
-	if err := planned(ctx, q, a.unjitted(), scan, `
+	if err := a.planned(ctx, q, a.unjitted(), scan, `
 		WITH idents AS MATERIALIZED (
 		  SELECT t.identity, ks.keys, ks.bound, ks.exempted FROM (SELECT unnest($2::text[]) COLLATE "C" AS identity) t
 		  CROSS JOIN LATERAL (WITH RECURSIVE `+keysSQL("$1::text", "t.identity", "$3")+`
@@ -1415,7 +1415,7 @@ func (a *Authorizer) reachable(ctx context.Context, s Subject, p Permission, ten
 			// jit_optimize_above_cost: compiling took a call 44ms where without it it takes 21, and
 			// 555ms where it takes 22.
 			query = func(ctx context.Context, q DB, sql string, args ...any) (pgx.Rows, error) {
-				return plannedQuery(ctx, q, a.unjitted(), sql, args...)
+				return a.plannedQuery(ctx, q, a.unjitted(), sql, args...)
 			}
 		}
 		rows, err := query(ctx, a.db, `
@@ -2196,7 +2196,7 @@ func (a *Authorizer) grantCounts(ctx context.Context, custom, alone, container, 
 		if a.history != "" {
 			return a.queryRowIndexed(ctx, a.db, query, read...).Scan(&resources, &containers)
 		}
-		rows, err := plannedQuery(ctx, a.db, a.unjitted(), query, read...)
+		rows, err := a.plannedQuery(ctx, a.db, a.unjitted(), query, read...)
 		return firstRow{rows: rows, err: err}.Scan(&resources, &containers)
 	}
 	if !more {
