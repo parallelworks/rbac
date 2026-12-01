@@ -1404,6 +1404,16 @@ func (a *Authorizer) WithTx(tx pgx.Tx) *Authorizer {
 	if a.asOf {
 		return a
 	}
+	// AsOf's transaction reads as of a time for the Authorizer its read is given alone: on another,
+	// as one a hook given it makes, a call refuses, as on any other Authorizer of it, rather than
+	// read the time's rows by the present clock (errReadingThePast).
+	for {
+		t, ok := tx.(asOfTx)
+		if !ok {
+			break
+		}
+		tx = t.Tx
+	}
 	b := *a
 	b.db = tx
 	return &b
