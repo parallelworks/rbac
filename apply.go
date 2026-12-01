@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
@@ -995,6 +996,12 @@ type authority struct {
 	// proven is holdsRole's checks of the grants decided by this authority, and by those on other
 	// scopes read with it that hand on just as it does.
 	proven *checked
+	// base is what the grants above the scope prove, shared by the scopes holding them (baseProof).
+	base *baseProof
+	// unconditional is set where it decides only grants with no condition (baseProof), which only
+	// its grants held for good or until a time give, so heldFor reads only how long each kind of
+	// those lasts (alwaysFor).
+	unconditional bool
 	// given is how long heldFor found the actor's grants give each permission, which turns neither
 	// on the role a check asks about nor on the end of the grant it decides, so a decision checking
 	// many roles that give the same, and a change deciding grants that end apart, read its grants
@@ -1860,7 +1867,7 @@ func (a *Authorizer) authoritiesIn(ctx context.Context, q DB, actor Subject, ten
 	// hand on is the same on both: what deciding a grant on one proved holds on the other, so a
 	// change reaching many, as one to the members of a group granted a role on each, walks the roles
 	// a role lists once.
-	proven := map[string]*checked{}
+	proven, bases := map[string]*checked{}, map[string]*baseProof{}
 	// What each condition was found to read of the subject holds on every scope: parsed for each, a
 	// change to members reaching 1,000 scopes under a condition parsed it 2,000 times, a third of
 	// its time.
@@ -1993,8 +2000,74 @@ func (a *Authorizer) authoritiesIn(ctx context.Context, q DB, actor Subject, ten
 			proven[k] = newChecked()
 		}
 		aus[i].proven = proven[k]
+		if ck == k {
+			continue
+		}
+		bp := bases[ck]
+		if bp == nil {
+			baseHeld := make([]holding, len(chosen[i].baseAt))
+			for j, at := range chosen[i].baseAt {
+				baseHeld[j] = heldOn[at]
+			}
+			var baseExcluded map[string]bool
+			if of != nil {
+				baseExcluded = excludedOf(of, baseHeld)
+			}
+			bp = &baseProof{proven: newChecked(), held: map[string]bool{}, excluded: baseExcluded}
+			bp.authority = sync.OnceValue(func() authority {
+				au := a.authorityOf(ctx, q, actor, r, baseHeld, nil, nil, b, baseExcluded)
+				// Where no constraint is configured, as for any scope this is shared by, none removes
+				// anything, before the transaction or in it.
+				au.values, au.subjects, au.constrained = values, parsed, a.constrain(ctx, actor, r)
+				au.unconditional = true
+				au.index.common, au.index.commonFor = common[ck], au.held
+				return au
+			})
+			bases[ck] = bp
+		}
+		// What the actor hands on can't turn on values a scope's own grants could exclude.
+		if maps.Equal(bp.excluded, excluded) {
+			aus[i].base = bp
+		}
 	}
 	return aus, got, nil
+}
+
+// baseProof is what the actor's grants above a split scope (heldCommon), alone, prove of the roles
+// it hands on with no condition, shared by every scope of the call holding them: a grant there
+// counts only those that hold for good or until a time, which a scope's own grants never take from
+// nor end sooner, so what they prove holds on each of them, and reads no condition. One a scope's
+// own grants are needed for is decided on its grants alone, as one with a condition is, which reads
+// conditions as it goes. Decided for each, adding a member to a group granted a role of 1,000
+// permissions on each of 1,000 clusters, by an actor holding it on the tenant and another role on
+// each cluster, took 4.4 s, against 0.15 s without those.
+type baseProof struct {
+	authority func() authority
+	// proven are holdsRole's checks of the base grants, and held whether they hold each role for
+	// types until a time.
+	proven   *checked
+	held     map[string]bool
+	excluded map[string]bool
+}
+
+// holds reports whether the grants above the scope alone hold everything def gives on a scope of a
+// type, unconditionally, until until.
+func (bp *baseProof) holds(a *Authorizer, scopeType string, def RoleDefinition, until time.Time) bool {
+	types := []string{scopeType}
+	if a.contains(scopeType) {
+		types = def.ResourceTypes
+	}
+	key := string(def.ID) + " " + strings.Join(types, ",") + " " + until.UTC().Format(time.RFC3339Nano)
+	if ok, found := bp.held[key]; found {
+		return ok
+	}
+	mark := bp.proven.mark()
+	_, _, ok := a.holdsRole(bp.authority(), def, types, "", until, bp.proven)
+	if !ok {
+		bp.proven.drop(mark)
+	}
+	bp.held[key] = ok
+	return ok
 }
 
 // positionsKey is a key of the positions at, found for each scope a change reaches, where formatting
@@ -2912,16 +2985,20 @@ func (au authority) heldFor(p Permission, types []string, typesKey, condition st
 	if !ok {
 		given = make([]lasting, len(types))
 		for i, rt := range types {
-			// Those whose conditions are read first: one held for good lasts as long as any can, so
-			// the rest needn't be read, nor their conditions.
-			gl := au.givenFor(p, rt)
-			if given[i] = gl.always; !given[i].forGood() && condition != "" {
-				under := gl.under(au, condition)
-				if !under.forGood() {
-					au.readAt(au.givingAt(p, rt))
-					under = au.givenFor(p, rt).under(au, condition)
+			if au.unconditional && condition == "" {
+				given[i] = au.alwaysFor(p, rt)
+			} else {
+				// Those whose conditions are read first: one held for good lasts as long as any can,
+				// so the rest needn't be read, nor their conditions.
+				gl := au.givenFor(p, rt)
+				if given[i] = gl.always; !given[i].forGood() && condition != "" {
+					under := gl.under(au, condition)
+					if !under.forGood() {
+						au.readAt(au.givingAt(p, rt))
+						under = au.givenFor(p, rt).under(au, condition)
+					}
+					given[i] = given[i].and(under)
 				}
-				given[i] = given[i].and(under)
 			}
 			// Nor the types after one none give it for, which no end gets past.
 			if !given[i].held {
@@ -2937,6 +3014,23 @@ func (au authority) heldFor(p Permission, types []string, typesKey, condition st
 		n = len(types)
 	}
 	return n
+}
+
+// alwaysFor is how long the actor's unconditional grants give p on a resource type, givenFor's
+// always, found of the kinds held unconditionally alone, each giving alike (givesOnce): where it
+// decides grants of no condition only, the grants held under one give nothing it needs. Walking
+// them too, beside conditional grants of 300 roles of 1,000 permissions on the tenant, what the
+// grants above each of 50 workspaces prove took a change to members reaching 300 clusters 15.7 s,
+// where it takes 1.4 s.
+func (au authority) alwaysFor(p Permission, resourceType string) lasting {
+	ix := au.indexed()
+	var l lasting
+	for k, kl := range ix.lasting {
+		if kl.held && gives(au.roles, au.held[ix.kinds[k][0]], p, resourceType) {
+			l = l.and(kl)
+		}
+	}
+	return l
 }
 
 // may reports whether the actor may do p, on resources of a type, in this request.
@@ -3153,9 +3247,15 @@ func (a *Authorizer) grantsDecided(au authority, pw power, scopeType string, gra
 		k := grantAsked{role: b.Role, condition: condition, until: until}
 		d, ok := decisions[k]
 		if !ok {
-			mark := proven.mark()
-			if d.lacks, d.by, d.ok = a.mayGrant(au, pw, scopeType, def, condition, until, proven); !d.ok {
-				proven.drop(mark)
+			// Where the power to grant any role is the scope's, what the grants above it prove of an
+			// unconditional grant holds on it (baseProof).
+			if au.base != nil && au.defining == nil && condition == "" && pw.any && !pw.lists(def.ID, condition) && au.base.holds(a, scopeType, def, until) {
+				d = grantDecided{ok: true}
+			} else {
+				mark := proven.mark()
+				if d.lacks, d.by, d.ok = a.mayGrant(au, pw, scopeType, def, condition, until, proven); !d.ok {
+					proven.drop(mark)
+				}
 			}
 			decisions[k] = d
 		}
