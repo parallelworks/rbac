@@ -147,14 +147,21 @@ where that is past the database's clock, where a check is refused (Expiry), and 
 column keeps no row once that is as late as the first time after `Filter` read the holding that the
 subject's membership, or its last path to one of its groups, ended. It compares the
 tenant and keys byte for byte, as `Authorize` does, whatever the columns' collation, in
-which their indexes still serve. For a row whose tenant or label column is NULL, the condition can
-be NULL rather than false, as SQL compares NULL: a `WHERE` clause leaves the row out all the same,
-but a query that selects the condition as a column reads it through `coalesce(..., false)` or
-`IS TRUE`. The subject's grants are matched through the path's index, whose
-cost for each row it finds grows with their number. Past a few on resources of the listed type, or
-past 128 on containers and the tenant, as one holding a grant on everything it created does, each of
-a row's keys is looked up among them instead, so a row costs a few lookups however many it holds; no
-index serves that, so the query then reads every row of the tenant its other conditions keep.
+which their indexes still serve. It runs by the host session's search_path, and names pg_catalog's
+operators of arrays and functions, as `OPERATOR(pg_catalog.&&)`, so none a schema on that path
+holds is taken in their place, as PostgreSQL would take one exact in its types, `&&(text[], text[])`,
+over pg_catalog's of any array, wherever the path names that schema, and keep every row: a schema
+named before pg_catalog can still take the place of the operators it leaves to the path, of the very
+types pg_catalog defines them for, as `=` of text, as it can in every statement of the session, so
+name none that another role may create in there ([History](#history), step 5). For a row whose
+tenant or label column is NULL, the condition can be NULL rather than false, as SQL compares
+NULL: a `WHERE` clause leaves the row out all the same, but a query that selects the condition as
+a column reads it through `coalesce(..., false)` or `IS TRUE`. The subject's grants are matched
+through the path's index, whose cost for each row it finds grows with their number. Past a few on
+resources of the listed type, or past 128 on containers and the tenant, as one holding a grant on
+everything it created does, each of a row's keys is looked up among them instead, so a row costs a
+few lookups however many it holds; no index serves that, so the query then reads every row of
+the tenant its other conditions keep.
 Denies, on resources and containers alike, are looked up so whatever their number, and of those
 naming the subject or its groups only theirs are read; denies naming the public or the tenant's
 members are read by type while the listed types hold few denies, or as of a time while history holds
@@ -1343,6 +1350,16 @@ have the server load a library or run a program of its choosing; and:
    starts from `Genesis`, and `Export` would sign what it holds. `History` and `Export` can't tell
    that table from history's own, which the application's role owns where these roles aren't set up,
    so they don't refuse it.
+5. No other role may create in a schema named before pg_catalog on the search_path of the
+   application's role or of a session running `Filter`'s condition: pg_catalog is searched first
+   unless the path names it, and where it names another schema first, an operator or function made
+   there of the types pg_catalog's takes is taken in its place, in the package's statements as in
+   the host's. One named after pg_catalog, as an extensions' schema often is, takes none of the
+   package's: PostgreSQL takes an operator or function exact in its types over pg_catalog's of any
+   array or element wherever the path names it, so the package's statements and `Filter`'s condition
+   name pg_catalog's for every function and every operator of arrays, and `rbac_group_members` does
+   from `0035_pinned_member_reads`; the operators they leave unnamed pg_catalog defines of the very
+   types they compare.
 
 A role that may create temporary tables, as every role may unless `TEMPORARY` is revoked from
 `PUBLIC`, reads its session's own tables and types before any schema's of the same name until it
@@ -1768,6 +1785,12 @@ the package's uses foreign data, so none of the roles needs any.
   3.6, about a tenth more than before. Building it keeps every write to
   `rbac_grants` waiting until migrating commits, though checks and searches go on.
   Code from before it reads as it did, by the scope, so replicas of either release run side by side.
+  `0035_pinned_member_reads` replaces `rbac_group_members`, which keeps its owner and who may execute
+  it and takes no lock on the tables, so the statements it runs by EXECUTE name pg_catalog's `unnest`
+  and `array_agg`: they are parsed by the caller's search_path, and an overload of a text array in
+  any schema on it, after pg_catalog too, was taken over them, and could have every check, list and
+  change read other members of a group, or none. Code before and after it run beside each other,
+  applied or not; until it is applied the function reads as before.
   Code from before advisory locks were keyed by SHA-256 must not run beside code after it, so a
   rolling upgrade across the two is unsafe: they key every lock apart, so a change by one waits for
   none by the other, and what each checks under its locks can change before it commits, as two

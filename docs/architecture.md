@@ -1376,13 +1376,21 @@ flowchart LR
   Nor where its client_encoding isn't UTF8, in which PostgreSQL converts the condition's arguments,
   the subject's keys among them, which would then match none of the denies naming it. Nor, but for
   one built in `AsOf`'s read, where `AsOf`'s settings stand in the transaction (`rbac.as_of`), as
-  history's views then stand in for the tables. It keeps only the rows whose own key is of the listed type, as a grant on a container
-  reaches every row under it, of any type, so one table can hold several. The planner has no
-  statistics of a path's first key and counts a test of it alone as keeping one row in 200, which
-  would turn a sorted page of a table of one type, whose condition no index serves, into a read and
-  sort of the whole tenant. So the type picks the keys a row's denies are looked up by, which the
-  planner counts alike whatever they are: a row of another type has none, so its lookup is unknown
-  rather than false, and the row is left out. The subject's grants are matched through the path's
+  history's views then stand in for the tables. Its operators and functions are found by the host
+  session's search_path, which can name a schema another role creates in: PostgreSQL takes one
+  exact in its types there over pg_catalog's of any array or element wherever the path names it,
+  after pg_catalog too, as `&&(text[], text[])` over `&&(anyarray, anyarray)`, which kept every row.
+  So the condition names pg_catalog's for each function and each operator of arrays, as
+  `OPERATOR(pg_catalog.&&)`, and leaves to the path only those pg_catalog defines of the very types
+  they compare, as `=` of text, which it finds in pg_catalog first unless the path names another
+  schema before it (Database roles). It keeps only the rows whose own key is of the listed type, as
+  a grant on a container reaches every row under it, of any type, so one table can hold several.
+  The planner has no statistics of a path's first key and counts a test of it alone as keeping one
+  row in 200, which would turn a sorted page of a table of one type, whose condition no index
+  serves, into a read and sort of the whole tenant. So the type picks the keys a row's denies are
+  looked up by, which the planner counts alike whatever they are: a row of another type has none, so
+  its lookup is unknown rather than false, and the row is left out. The subject's grants are matched
+  through the path's
   GIN index, which merges the rows each finds, so its cost for each row grows with their number.
   Past a few on resources of the listed type, each row's own key is looked up in a hash of them, and
   past 128 on containers and the tenant, or past a few alongside those, each of its keys in one
@@ -2238,6 +2246,32 @@ flowchart LR
     expired -->|"rbac_record runs as"| histrole
     admin -->|"PruneHistory"| hist
 ```
+
+Every statement runs by its session's search_path, which names the package's schema first, and
+pg_catalog before it unless it names pg_catalog itself. PostgreSQL chooses an operator or a function
+by the types it is given before it looks at the path: one exact in them, in any schema the path
+names, is taken over pg_catalog's of any array or element (`anyarray`, `anyelement`, `"any"`), or
+over one reached through a cast, as `oid` from `regclass`. A role that may create in a schema on
+the path, as one extensions are installed in, which the application's role may not (README, step
+4), could so run its code as whoever runs a statement, and change what it decides: `&&` of text
+arrays took the deny look-ups, so a check missed a deny naming the subject, and `Filter`'s overlap,
+so its condition kept every row; `=` of text arrays, a row's IS DISTINCT FROM, so a change to a
+deny's principals, a role's permissions or an eligibility's approvers was written as none; `unnest`
+of a text array dropped the subject's keys. So every function a statement the package builds in Go
+calls names pg_catalog's, `pg_catalog.unnest`, but `unnest` of several arrays in FROM, which
+PostgreSQL expands only as so spelled, into pg_catalog's, and `hashtextextended`, which the key index
+on grants is matched by, called with a bigint seed, the types of pg_catalog's; every operator of
+arrays names pg_catalog's, `OPERATOR(pg_catalog.&&)`, `@>`, `<@`, `||`, and a stored list is
+compared with the one a change writes by `OPERATOR(pg_catalog.<>)`, not in the row its other columns
+are compared as. A qualified name is the same operator or function, so plans and the indexes they
+use are unchanged. `rbac_group_members` runs its statements by EXECUTE, parsed by its caller's
+path, so from `0035_pinned_member_reads` they name pg_catalog's too, as the package's other
+functions' bodies, parsed as they are made, do. Operators of the very types pg_catalog defines them
+for, as `=` of text, stay unqualified: an overload of those types in a schema named after
+pg_catalog is never taken, and one named before pg_catalog takes the place of pg_catalog's in every
+statement of the session, the host's own too, which no naming in the package's statements could
+keep from the host's; so the application's search_path, and that of any session running `Filter`'s
+condition, names no schema before pg_catalog that another role may create in.
 
 ## Bounds
 
