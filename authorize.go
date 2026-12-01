@@ -1727,8 +1727,14 @@ func (a *Authorizer) Filter(ctx context.Context, s Subject, p Permission, tenant
 	// condition would keep what they remove. Nor can the package set its client_encoding: in another
 	// than UTF8, PostgreSQL converts the arguments, so the subject's keys match none of its denies.
 	// So it keeps no row unless the one is 0 and the other UTF8, tests of no row's columns, which a
-	// plan evaluates once.
-	pred.SQL = "(pg_catalog.current_setting('gin_fuzzy_search_limit') = '0' AND pg_catalog.current_setting('client_encoding') = 'UTF8' AND " + pred.SQL + kept + ")"
+	// plan evaluates once. Nor, but as of a time, where AsOf's settings stand in the transaction, as
+	// within its read or where its savepoint was left standing (ErrRollback): history's views then
+	// stand in for the tables, and the condition would keep what a grant deleted since gave.
+	guard := "pg_catalog.current_setting('gin_fuzzy_search_limit') = '0' AND pg_catalog.current_setting('client_encoding') = 'UTF8'"
+	if !a.asOf {
+		guard += " AND coalesce(pg_catalog.current_setting('rbac.as_of', true), '') = ''"
+	}
+	pred.SQL = "(" + guard + " AND " + pred.SQL + kept + ")"
 	pred.Args = append(pred.Args, args...)
 	return pred, nil
 }

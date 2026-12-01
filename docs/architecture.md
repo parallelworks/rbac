@@ -1344,7 +1344,9 @@ flowchart LR
   0), as the denies naming the subject are found through GIN indexes, which then return part of
   them, and the package doesn't set the host's session: a test of no row, which the plan makes once.
   Nor where its client_encoding isn't UTF8, in which PostgreSQL converts the condition's arguments,
-  the subject's keys among them, which would then match none of the denies naming it. It keeps only the rows whose own key is of the listed type, as a grant on a container
+  the subject's keys among them, which would then match none of the denies naming it. Nor, but for
+  one built in `AsOf`'s read, where `AsOf`'s settings stand in the transaction (`rbac.as_of`), as
+  history's views then stand in for the tables. It keeps only the rows whose own key is of the listed type, as a grant on a container
   reaches every row under it, of any type, so one table can hold several. The planner has no
   statistics of a path's first key and counts a test of it alone as keeping one row in 200, which
   would turn a sorted page of a table of one type, whose condition no index serves, into a read and
@@ -1533,7 +1535,8 @@ flowchart TB
   which tells the host to roll back. As a host may yet go on in that transaction, the statement
   setting planner settings that every read and change sends first (`settingBatch`) reads `rbac.as_of`
   too, in the same round trip, and every call but one on the transaction `AsOf`'s read runs in
-  (`asOfTx`) refuses one where it is set (`settingsSet`), costing nothing measurable: 2,000
+  (`asOfTx`) refuses one where it is set (`settingsSet`), and a `Filter` condition of no time keeps
+  no row there, costing nothing measurable: 2,000
   `Authorize` under `WithTx` took 547 to 588 µs each with it, and 562 to 588 µs without.
 - **Rows in one order.** Under its advisory locks, a change holds the rows it may wait for in one
   order of tables, each table's in its own order: eligibilities (by scope, principal and id), denies

@@ -365,6 +365,78 @@ func TestACallWithinAsOfsReadOnAnotherAuthorizerOfTheHostsTransactionRefusesIt(t
 	}
 }
 
+// A Filter condition of no time, run on the host's transaction where AsOf's settings stand, within
+// its read or where its savepoint was left standing, read history's views as the tables, and kept
+// what a grant deleted since gave, as no call there may. It keeps no row there; one of the time,
+// within the read, keeps what the time's grants gave.
+func TestAFilterConditionOfNoTimeKeepsNoRowWhereAsOfsSettingsStand(t *testing.T) {
+	h := setup(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	u, v := h.as(t, "u"), h.as(t, "v")
+	h.seed(t, grant(cluster.Scope(), "cluster.login", rbac.User, "u"), grant(cluster.Scope(), "cluster.login", rbac.User, "v"))
+	if _, err := h.pool.Exec(ctx, `CREATE TABLE clusters (tenant text NOT NULL, id text NOT NULL, path text[] NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.pool.Exec(ctx, `INSERT INTO clusters VALUES ('t1', 'c1', $1)`, h.path(t, cluster)); err != nil {
+		t.Fatal(err)
+	}
+	filter := func(a *rbac.Authorizer, s rbac.Subject) rbac.Predicate {
+		t.Helper()
+		pred, err := a.Filter(ctx, s, login, "t1", "cluster", rbac.Columns{Tenant: "tenant", Path: "path"}, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return pred
+	}
+	ofU, ofV := filter(h.authz, u), filter(h.authz, v)
+	at := dbNow(t, h)
+	if _, err := h.pool.Exec(ctx, `DELETE FROM rbac_grants WHERE principal_id = 'u'`); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := h.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	kept := func(pred rbac.Predicate) []string {
+		t.Helper()
+		rows, _ := tx.Query(ctx, `SELECT id FROM clusters WHERE `+pred.SQL, pred.Args...)
+		ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ids
+	}
+	if got := kept(ofV); !slices.Equal(got, []string{"c1"}) {
+		t.Fatalf("v's condition on the host's transaction kept %v", got)
+	}
+	var rows pgx.Rows
+	err = h.authz.WithTx(tx).AsOf(ctx, "t1", at, func(b *rbac.Authorizer) error {
+		if got := kept(filter(b, u)); !slices.Equal(got, []string{"c1"}) {
+			t.Errorf("u's condition as of the time kept %v", got)
+		}
+		if got := kept(ofU); len(got) > 0 {
+			t.Errorf("u's condition of no time within AsOf's read kept %v", got)
+		}
+		var err error
+		if rows, err = tx.Query(ctx, `SELECT generate_series(1, 100000)`); err != nil {
+			return err
+		}
+		rows.Next()
+		return errors.New("read failed")
+	})
+	if rows != nil {
+		rows.Close()
+	}
+	if !errors.Is(err, rbac.ErrRollback) {
+		t.Fatalf("AsOf with rows left open: %v", err)
+	}
+	if got := kept(ofU); len(got) > 0 {
+		t.Errorf("u's condition of no time where AsOf's savepoint stands kept %v", got)
+	}
+}
+
 // Planned for their arguments over history's views, statements as of a time cost past
 // jit_above_cost though they read little, and compiling one takes far longer than running it: a
 // read as of a time runs without JIT, and leaves the host its own setting, on its own transaction

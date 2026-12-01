@@ -177,7 +177,10 @@ other queries.
 Run it in a session whose client_encoding is UTF8, which pgx neither sets nor checks: a role's, the
 database's or the connection's settings can name another. In another, PostgreSQL converts the
 condition's arguments, the subject's keys among them, which would then match none of the denies
-naming it, so the condition keeps no row there.
+naming it, so the condition keeps no row there. Nor, but for one `AsOf`'s read built, does it keep
+any on a transaction `AsOf`'s settings stand in, within its read or where its savepoint was left
+standing (`rbac.ErrRollback`): history's views stand in for the tables there, so it would keep what
+a grant deleted since gave.
 
 ## Policies
 
@@ -1835,8 +1838,9 @@ the package's uses foreign data, so none of the roles needs any.
   joining the panic's value, matches `rbac.ErrRollback`: close what the hook opened, roll the host's
   transaction back whatever else the error matches, and run it again from its start. Until it rolls
   back, every call on that transaction refuses it as `rbac.ErrRollback` too, but those of the
-  Authorizer an `AsOf` read is given, rather than read the past as the present; that costs no round
-  trip, as the statement each call sends first reads `rbac.as_of` too. `ValidateGrant`, the
+  Authorizer an `AsOf` read is given, rather than read the past as the present, and a `Filter`
+  condition but one that read built keeps no row there; that costs no round trip, as the statement
+  each call sends first reads `rbac.as_of` too. `ValidateGrant`, the
   constraints and `Config.ResourceOf` are asked before a change's savepoint begins, so rows they
   leave open fail the change with nothing begun, as "conn busy"; `OnChange` is given the change's
   transaction, and `AsOf`'s read, and the hooks its calls ask, the read's.
