@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
@@ -995,6 +996,12 @@ type authority struct {
 	// proven is holdsRole's checks of the grants decided by this authority, and by those on other
 	// scopes read with it that hand on just as it does.
 	proven *checked
+	// base is what the grants above the scope prove, shared by the scopes holding them (baseProof).
+	base *baseProof
+	// unconditional is set where it decides only grants with no condition (baseProof), which only
+	// its grants held for good or until a time give, so heldFor reads only how long each kind of
+	// those lasts (alwaysFor).
+	unconditional bool
 	// given is how long heldFor found the actor's grants give each permission, which turns neither
 	// on the role a check asks about nor on the end of the grant it decides, so a decision checking
 	// many roles that give the same, and a change deciding grants that end apart, read its grants
@@ -1860,7 +1867,7 @@ func (a *Authorizer) authoritiesIn(ctx context.Context, q DB, actor Subject, ten
 	// hand on is the same on both: what deciding a grant on one proved holds on the other, so a
 	// change reaching many, as one to the members of a group granted a role on each, walks the roles
 	// a role lists once.
-	proven := map[string]*checked{}
+	proven, bases := map[string]*checked{}, map[string]*baseProof{}
 	// What each condition was found to read of the subject holds on every scope: parsed for each, a
 	// change to members reaching 1,000 scopes under a condition parsed it 2,000 times, a third of
 	// its time.
@@ -1888,7 +1895,7 @@ func (a *Authorizer) authoritiesIn(ctx context.Context, q DB, actor Subject, ten
 		key           string
 		baseAt, ownAt []int
 	}
-	full, splits := make([]string, len(on)), make([][]splitAt, len(on))
+	full := make([]string, len(on))
 	// A scope holding the same grants as another shares them all, so it isn't split, nor is what it
 	// would split on found: split, a change to members reaching 1,000 clusters of one workspace where
 	// the actor held a grant took 8% longer, and finding for each what it would split on, 11%.
@@ -1897,10 +1904,6 @@ func (a *Authorizer) authoritiesIn(ctx context.Context, q DB, actor Subject, ten
 		full[i] = positionsKey(heldAt[i])
 		whole[full[i]]++
 	}
-	// Only where several scopes would find those above them apart, each holding no more below them:
-	// for one, or one holding most of its grants below them, it costs more than it saves, and a
-	// change to members reaching a cluster where the actor held 300 grants took 4% longer.
-	splitting := map[string]int{}
 	// Every path holds the tenant's scope, where the actor's grants mostly are: those told once for
 	// the call, as compared with each path's scopes, they took a change reaching 5,000 clusters 2%
 	// longer.
@@ -1909,56 +1912,102 @@ func (a *Authorizer) authoritiesIn(ctx context.Context, q DB, actor Subject, ten
 	for k, h := range held {
 		onTenant[k] = h.scope == tenantKey
 	}
-	var depthOf, count []int
+	// Where each scope could split: at each depth adding grants below it, nearest first, while those
+	// are no more than the rest, as for one, or one holding most of its grants below, it costs more
+	// than it saves, and a change to members reaching a cluster where the actor held 300 grants took
+	// 4% longer. Each is told by how many grants are above it and a sum of their positions, mixed,
+	// found in one walk of each scope's grants, so two telling apart hold different grants; only
+	// those of a sum another shares are keyed. Keyed at each depth, each copying the scope's grants,
+	// a change to members reaching 2,000 clusters under a chain of 30 workspaces, by an actor holding
+	// a grant on each and conditional grants of 300 roles on the tenant, took 2.8 s, against 1.2 s
+	// under one.
+	type candidate struct {
+		i, d, below int
+		sum         uint64
+	}
+	type told struct {
+		n   int
+		sum uint64
+	}
+	cands, depthOf, telling := make([][]candidate, len(on)), make([][]int, len(on)), map[told][]candidate{}
+	var count []int
+	var sums []uint64
 	for i := range on {
 		if whole[full[i]] > 1 {
 			continue
 		}
-		// How deep on its path each grant is, and how many are at each depth.
-		depthOf = slices.Grow(depthOf[:0], len(heldAt[i]))[:len(heldAt[i])]
+		splittingGrants(len(heldAt[i]))
+		// How deep on its path each grant is, and how many are at each depth, and their sum.
+		depthOf[i] = make([]int, len(heldAt[i]))
 		count = slices.Grow(count[:0], len(paths[i]))[:len(paths[i])]
+		sums = slices.Grow(sums[:0], len(paths[i]))[:len(paths[i])]
 		clear(count)
+		clear(sums)
+		var all uint64
 		atTenant := slices.Index(paths[i], tenantKey)
 		for j, k := range heldAt[i] {
 			d := atTenant
 			if !onTenant[k] {
 				d = slices.Index(paths[i], held[k].scope)
 			}
-			depthOf[j] = d
-			count[d]++
+			m := mixedPosition(k)
+			depthOf[i][j], count[d], sums[d], all = d, count[d]+1, sums[d]+m, all+m
 		}
-		// Each depth adding grants below it, nearest first.
-		below := 0
+		below, belowSum := 0, uint64(0)
 		for d := 1; d < len(paths[i]); d++ {
-			below += count[d-1]
+			below, belowSum = below+count[d-1], belowSum+sums[d-1]
 			if n := len(heldAt[i]) - below; below > n {
 				break
 			}
 			if count[d-1] == 0 {
 				continue
 			}
-			own, base, above := make([]int, 0, below), make([]int, 0, len(heldAt[i])-below), make([]int, 0, len(heldAt[i])-below)
-			for j, k := range heldAt[i] {
-				if depthOf[j] < d {
-					own = append(own, j)
-				} else {
-					base, above = append(base, j), append(above, k)
-				}
-			}
-			splits[i] = append(splits[i], splitAt{key: positionsKey(above), baseAt: base, ownAt: own})
-			splitting[splits[i][len(splits[i])-1].key]++
+			c := candidate{i: i, d: d, below: below, sum: all - belowSum}
+			cands[i] = append(cands[i], c)
+			t := told{len(heldAt[i]) - below, c.sum}
+			telling[t] = append(telling[t], c)
 		}
 	}
-	// Each scope splits at the nearest depth whose grants above it another scope splits on too, and
-	// only where one still does once each has chosen.
+	keyed := map[candidate]string{}
+	keyOf := func(c candidate) string {
+		if k, ok := keyed[c]; ok {
+			return k
+		}
+		splittingGrants(len(heldAt[c.i]))
+		above := make([]int, 0, len(heldAt[c.i])-c.below)
+		for j, k := range heldAt[c.i] {
+			if depthOf[c.i][j] >= c.d {
+				above = append(above, k)
+			}
+		}
+		keyed[c] = positionsKey(above)
+		return keyed[c]
+	}
+	// Each scope splits at the nearest depth whose grants above it another scope could split on too,
+	// and only where one still does once each has chosen.
 	chosen, sharing := make([]*splitAt, len(on)), map[string]int{}
 	for i := range on {
-		for n := range splits[i] {
-			if sp := &splits[i][n]; splitting[sp.key] > 1 {
-				chosen[i] = sp
-				sharing[sp.key]++
-				break
+		for _, c := range cands[i] {
+			others := telling[told{len(heldAt[i]) - c.below, c.sum}]
+			if len(others) < 2 {
+				continue
 			}
+			key := keyOf(c)
+			if !slices.ContainsFunc(others, func(o candidate) bool { return o != c && keyOf(o) == key }) {
+				continue
+			}
+			splittingGrants(len(heldAt[i]))
+			sp := &splitAt{key: key, baseAt: make([]int, 0, len(heldAt[i])-c.below), ownAt: make([]int, 0, c.below)}
+			for j := range heldAt[i] {
+				if depthOf[i][j] < c.d {
+					sp.ownAt = append(sp.ownAt, j)
+				} else {
+					sp.baseAt = append(sp.baseAt, j)
+				}
+			}
+			chosen[i] = sp
+			sharing[key]++
+			break
 		}
 	}
 	for i, r := range on {
@@ -1993,8 +2042,74 @@ func (a *Authorizer) authoritiesIn(ctx context.Context, q DB, actor Subject, ten
 			proven[k] = newChecked()
 		}
 		aus[i].proven = proven[k]
+		if ck == k {
+			continue
+		}
+		bp := bases[ck]
+		if bp == nil {
+			baseHeld := make([]holding, len(chosen[i].baseAt))
+			for j, at := range chosen[i].baseAt {
+				baseHeld[j] = heldOn[at]
+			}
+			var baseExcluded map[string]bool
+			if of != nil {
+				baseExcluded = excludedOf(of, baseHeld)
+			}
+			bp = &baseProof{proven: newChecked(), held: map[string]bool{}, excluded: baseExcluded}
+			bp.authority = sync.OnceValue(func() authority {
+				au := a.authorityOf(ctx, q, actor, r, baseHeld, nil, nil, b, baseExcluded)
+				// Where no constraint is configured, as for any scope this is shared by, none removes
+				// anything, before the transaction or in it.
+				au.values, au.subjects, au.constrained = values, parsed, a.constrain(ctx, actor, r)
+				au.unconditional = true
+				au.index.common, au.index.commonFor = common[ck], au.held
+				return au
+			})
+			bases[ck] = bp
+		}
+		// What the actor hands on can't turn on values a scope's own grants could exclude.
+		if maps.Equal(bp.excluded, excluded) {
+			aus[i].base = bp
+		}
 	}
 	return aus, got, nil
+}
+
+// baseProof is what the actor's grants above a split scope (heldCommon), alone, prove of the roles
+// it hands on with no condition, shared by every scope of the call holding them: a grant there
+// counts only those that hold for good or until a time, which a scope's own grants never take from
+// nor end sooner, so what they prove holds on each of them, and reads no condition. One a scope's
+// own grants are needed for is decided on its grants alone, as one with a condition is, which reads
+// conditions as it goes. Decided for each, adding a member to a group granted a role of 1,000
+// permissions on each of 1,000 clusters, by an actor holding it on the tenant and another role on
+// each cluster, took 4.4 s, against 0.15 s without those.
+type baseProof struct {
+	authority func() authority
+	// proven are holdsRole's checks of the base grants, and held whether they hold each role for
+	// types until a time.
+	proven   *checked
+	held     map[string]bool
+	excluded map[string]bool
+}
+
+// holds reports whether the grants above the scope alone hold everything def gives on a scope of a
+// type, unconditionally, until until.
+func (bp *baseProof) holds(a *Authorizer, scopeType string, def RoleDefinition, until time.Time) bool {
+	types := []string{scopeType}
+	if a.contains(scopeType) {
+		types = def.ResourceTypes
+	}
+	key := string(def.ID) + " " + strings.Join(types, ",") + " " + until.UTC().Format(time.RFC3339Nano)
+	if ok, found := bp.held[key]; found {
+		return ok
+	}
+	mark := bp.proven.mark()
+	_, _, ok := a.holdsRole(bp.authority(), def, types, "", until, bp.proven)
+	if !ok {
+		bp.proven.drop(mark)
+	}
+	bp.held[key] = ok
+	return ok
 }
 
 // positionsKey is a key of the positions at, found for each scope a change reaches, where formatting
@@ -2006,6 +2121,20 @@ func positionsKey(at []int) string {
 		b = append(b, ' ')
 	}
 	return string(b)
+}
+
+// splittingGrants runs as authoritiesIn walks n of a scope's grants finding where to split them, as
+// a test counts what finding it costs.
+var splittingGrants = func(int) {}
+
+// mixedPosition is a grant's position, its bits mixed, so a sum of the positions of some grants
+// tells them from others but where they are the same grants, or rarely, by chance: where it
+// doesn't, their keys do (positionsKey).
+func mixedPosition(k int) uint64 {
+	x := uint64(k) + 0x9e3779b97f4a7c15 //nolint:gosec // G115: a position is never negative, and only its bits are mixed
+	x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9
+	x = (x ^ (x >> 27)) * 0x94d049bb133111eb
+	return x ^ (x >> 31)
 }
 
 // onPaths returns, for each of paths, those of xs whose scope is on it, in the order of xs, as a
@@ -2660,7 +2789,9 @@ func (au authority) readFrom(ends []ending, left []Role, latest func(Role) time.
 		pending[role] = true
 	}
 	looked := map[Permission]bool{}
-	gone, spent, kept := 0, 0, 0
+	// What the walk costs, against which what it keeps is bounded: the roles it maps, each
+	// permission it visits and each role it looks up.
+	gone, spent, kept := 0, len(walk), 0
 	for j, e := range ends {
 		for ; gone < len(walk) && latest(walk[gone]).Before(e.until); gone++ {
 			delete(pending, walk[gone])
@@ -2669,6 +2800,7 @@ func (au authority) readFrom(ends []ending, left []Role, latest func(Role) time.
 			break
 		}
 		for p := range ask(j) {
+			spent++
 			if looked[p] {
 				continue
 			}
@@ -2697,13 +2829,16 @@ func (au authority) readFrom(ends []ending, left []Role, latest func(Role) time.
 		}
 		// Those still left were asked about every permission e asks, here or for a sooner end, and
 		// give none: kept for e's role, as the direct path keeps them, so another scope granting it
-		// beside other roles walks them no more, where the walk looked up at least as many roles as
-		// that keeps. Kept only for the ends together, where a group was granted other roles on each
-		// of 1,000 clusters, roles of more permissions than asked, 300 giving what was asked and 300
-		// giving nothing asked, had each walk every asked permission's 300 roles, 13.7 s, where one
-		// granted the same roles on each took 1.3 s; kept whatever the walk cost, an Apply granting
-		// 1,000 roles beside 300 roles giving nothing asked, its walk looking up next to nothing,
-		// kept 300,000 and took a fifth longer.
+		// beside other roles walks them no more, where the walk cost at least as much as that keeps.
+		// Kept only for the ends together, where a group was granted other roles on each of 1,000
+		// clusters, roles of more permissions than asked, 300 giving what was asked and 300 giving
+		// nothing asked, had each walk every asked permission's 300 roles, 13.7 s, where one granted
+		// the same roles on each took 1.3 s; kept whatever the walk cost, an Apply granting 1,000
+		// roles beside 300 roles giving nothing asked, its walk looking up next to nothing, kept
+		// 300,000 and took a fifth longer. Bounded by the roles it looked up alone, a walk finding
+		// none of those roles among the givers of the 1,000 permissions each scope's roles asked kept
+		// nothing, and the change, with 300 giving nothing asked beside 300 giving what was asked,
+		// took 3.8 s, against 1.5 s without them.
 		if keep && len(pending) > 0 && spent >= kept+len(pending) {
 			for role := range pending {
 				gv.givesNothing(role, e.def.ID)
@@ -2906,16 +3041,20 @@ func (au authority) heldFor(p Permission, types []string, typesKey, condition st
 	if !ok {
 		given = make([]lasting, len(types))
 		for i, rt := range types {
-			// Those whose conditions are read first: one held for good lasts as long as any can, so
-			// the rest needn't be read, nor their conditions.
-			gl := au.givenFor(p, rt)
-			if given[i] = gl.always; !given[i].forGood() && condition != "" {
-				under := gl.under(au, condition)
-				if !under.forGood() {
-					au.readAt(au.givingAt(p, rt))
-					under = au.givenFor(p, rt).under(au, condition)
+			if au.unconditional && condition == "" {
+				given[i] = au.alwaysFor(p, rt)
+			} else {
+				// Those whose conditions are read first: one held for good lasts as long as any can,
+				// so the rest needn't be read, nor their conditions.
+				gl := au.givenFor(p, rt)
+				if given[i] = gl.always; !given[i].forGood() && condition != "" {
+					under := gl.under(au, condition)
+					if !under.forGood() {
+						au.readAt(au.givingAt(p, rt))
+						under = au.givenFor(p, rt).under(au, condition)
+					}
+					given[i] = given[i].and(under)
 				}
-				given[i] = given[i].and(under)
 			}
 			// Nor the types after one none give it for, which no end gets past.
 			if !given[i].held {
@@ -2931,6 +3070,23 @@ func (au authority) heldFor(p Permission, types []string, typesKey, condition st
 		n = len(types)
 	}
 	return n
+}
+
+// alwaysFor is how long the actor's unconditional grants give p on a resource type, givenFor's
+// always, found of the kinds held unconditionally alone, each giving alike (givesOnce): where it
+// decides grants of no condition only, the grants held under one give nothing it needs. Walking
+// them too, beside conditional grants of 300 roles of 1,000 permissions on the tenant, what the
+// grants above each of 50 workspaces prove took a change to members reaching 300 clusters 15.7 s,
+// where it takes 1.4 s.
+func (au authority) alwaysFor(p Permission, resourceType string) lasting {
+	ix := au.indexed()
+	var l lasting
+	for k, kl := range ix.lasting {
+		if kl.held && gives(au.roles, au.held[ix.kinds[k][0]], p, resourceType) {
+			l = l.and(kl)
+		}
+	}
+	return l
 }
 
 // may reports whether the actor may do p, on resources of a type, in this request.
@@ -3147,9 +3303,15 @@ func (a *Authorizer) grantsDecided(au authority, pw power, scopeType string, gra
 		k := grantAsked{role: b.Role, condition: condition, until: until}
 		d, ok := decisions[k]
 		if !ok {
-			mark := proven.mark()
-			if d.lacks, d.by, d.ok = a.mayGrant(au, pw, scopeType, def, condition, until, proven); !d.ok {
-				proven.drop(mark)
+			// Where the power to grant any role is the scope's, what the grants above it prove of an
+			// unconditional grant holds on it (baseProof).
+			if au.base != nil && au.defining == nil && condition == "" && pw.any && !pw.lists(def.ID, condition) && au.base.holds(a, scopeType, def, until) {
+				d = grantDecided{ok: true}
+			} else {
+				mark := proven.mark()
+				if d.lacks, d.by, d.ok = a.mayGrant(au, pw, scopeType, def, condition, until, proven); !d.ok {
+					proven.drop(mark)
+				}
 			}
 			decisions[k] = d
 		}

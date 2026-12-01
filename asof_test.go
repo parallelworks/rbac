@@ -365,6 +365,69 @@ func TestACallWithinAsOfsReadOnAnotherAuthorizerOfTheHostsTransactionRefusesIt(t
 	}
 }
 
+// Within AsOf's read, a hook is given the read's transaction, and one calling back into the package
+// on it, through WithTx, made another Authorizer of it, which read the past as the present: a grant
+// deleted since, as of the time, by the present clock. It refuses it, as a call on any other
+// Authorizer of that transaction does, on the pool and under WithTx; the Authorizer the read is
+// given reads as of the time still.
+func TestAHooksCallOnAsOfsTransactionRefusesIt(t *testing.T) {
+	var (
+		probing bool
+		hooked  []error
+		authz   *rbac.Authorizer
+	)
+	u := rbac.Subject{Principal: identity("u")}
+	h := setup(t, func(c *rbac.Config) {
+		c.Constraints = append(c.Constraints, rbac.Constraint{Name: "probe", Deny: func(ctx context.Context, q rbac.DB, in rbac.ConstraintInput) (bool, error) {
+			if !probing {
+				return false, nil
+			}
+			probing = false
+			tx, ok := q.(pgx.Tx)
+			if !ok {
+				t.Errorf("the hook was given %T, not the read's transaction", q)
+				return false, nil
+			}
+			hooked = append(hooked, authz.WithTx(tx).Authorize(ctx, u, login, cluster))
+			return false, nil
+		}})
+	})
+	authz = h.authz
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	h.as(t, "u")
+	m := h.as(t, "m")
+	h.seed(t, grant(cluster.Scope(), "cluster.login", rbac.User, "u"), grant(cluster.Scope(), "cluster.admin", rbac.User, "m"))
+	at := dbNow(t, h)
+	if _, err := h.pool.Exec(ctx, `DELETE FROM rbac_grants WHERE principal_id = 'u'`); err != nil {
+		t.Fatal(err)
+	}
+	for _, under := range []string{"the pool", "the host's transaction"} {
+		a := h.authz
+		if under == "the host's transaction" {
+			tx, err := h.pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+			a = h.authz.WithTx(tx)
+		}
+		hooked = nil
+		if err := a.AsOf(ctx, "t1", at, func(b *rbac.Authorizer) error {
+			if err := b.Authorize(ctx, u, login, cluster); err != nil {
+				t.Errorf("on %s, as of the time, on the Authorizer read is given: %v", under, err)
+			}
+			probing = true
+			return b.Authorize(ctx, m, view, cluster)
+		}); err != nil {
+			t.Errorf("on %s: %v", under, err)
+		}
+		if len(hooked) != 1 || !errors.Is(hooked[0], rbac.ErrRollback) {
+			t.Errorf("on %s, a hook's call on the read's transaction decided %v", under, hooked)
+		}
+	}
+}
+
 // A Filter condition of no time, run on the host's transaction where AsOf's settings stand, within
 // its read or where its savepoint was left standing, read history's views as the tables, and kept
 // what a grant deleted since gave, as no call there may. It keeps no row there; one of the time,

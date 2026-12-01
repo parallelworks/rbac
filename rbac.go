@@ -612,7 +612,8 @@ type Constraint struct {
 	// read the host's policy in the same transaction. A read asks before its own transaction, so
 	// Deny may query the host's pool there too; but under AsOf, as under WithTx, q is a transaction
 	// that holds one of the pool's connections while Deny runs, so query q: a query of the pool
-	// waits for another connection, which on a busy pool may never come.
+	// waits for another connection, which on a busy pool may never come. Under AsOf, q reads as of
+	// its time, but a call on an Authorizer WithTx makes of it refuses as ErrRollback.
 	Deny func(ctx context.Context, q DB, in ConstraintInput) (bool, error)
 }
 
@@ -806,7 +807,7 @@ var (
 	// have handed to another goroutine by then. Until the host rolls back, a check, list, search or
 	// change on a transaction AsOf's savepoint left its settings in matches it too, but on the
 	// Authorizer AsOf's read is given, as one made within that read on another Authorizer of the
-	// transaction does.
+	// transaction does, as one a hook makes of the transaction it is given with WithTx.
 	ErrRollback = errors.New("rbac: the call's savepoint stands in the host's transaction, which must be rolled back")
 )
 
@@ -1403,6 +1404,16 @@ func (a *Authorizer) WithTx(tx pgx.Tx) *Authorizer {
 	// the tables as they are now.
 	if a.asOf {
 		return a
+	}
+	// AsOf's transaction reads as of a time for the Authorizer its read is given alone: on another,
+	// as one a hook given it makes, a call refuses, as on any other Authorizer of it, rather than
+	// read the time's rows by the present clock (errReadingThePast).
+	for {
+		t, ok := tx.(asOfTx)
+		if !ok {
+			break
+		}
+		tx = t.Tx
 	}
 	b := *a
 	b.db = tx

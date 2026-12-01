@@ -1085,9 +1085,9 @@ sequenceDiagram
   permission is looked up among the roles giving it or those left, where they are fewer, and none
   is looked up once none is left. A role found to give nothing a grant of an end's role asks is
   kept so for every authority of the call, by that role (`givers.nothing`): by the walk, once it
-  has looked up each permission an end asks, for that end, where it looked up at least as many
-  roles as that keeps, and otherwise by the ends' roles together (`givers.none`). Each is consulted
-  before anything is looked up,
+  has looked up each permission an end asks, for that end, where the walk cost at least as much as
+  that keeps, in the roles it mapped and looked up and the permissions it visited, and otherwise by
+  the ends' roles together (`givers.none`). Each is consulted before anything is looked up,
   as is what deciding a grant of each role asks (`asking`), unless `SetRole` checks a role it
   defines, which resolves it as it will be. Never found, one role giving
   nothing asked had every scope a change to members reached look up every role giving each
@@ -1102,7 +1102,10 @@ sequenceDiagram
   by the walk too, roles of more permissions than asked, 300 giving it and 300 giving nothing asked,
   had the same 1,000 clusters walk the 300 giving each asked permission for each, 13.7 s; kept by
   the walk whatever it cost, an `Apply` granting 1,000 roles beside 300 roles giving nothing asked,
-  its walk looking up next to nothing, kept 300,000 and took a fifth longer. A read
+  its walk looking up next to nothing, kept 300,000 and took a fifth longer; and bounded by the
+  roles it looked up alone, a walk finding none of the roles it walked among the givers of the
+  1,000 permissions each scope's roles asked kept nothing, and the change, beside 300 roles giving
+  what was asked, took 3.8 s, against 1.5 s without those. A read
   that fails leaves the grants it was for met by nothing, and the change, or `Grantable`, returns
   its error.
 - **Freezes.** A constraint removing `<type>:grant` from the actor on a scope, as a host freezes
@@ -1208,7 +1211,22 @@ sequenceDiagram
   all of an authority's grants, one of the actor's own on each cluster had them all indexed for
   each, 4.7 s, against 1.4 s without it; split only at the scope itself, one on each cluster's
   workspace, 8.7 s, against 2.8 s with every cluster in one, where split at the workspace too, a
-  change reaching 1,000 clusters of one workspace took 8% longer. How long the grants giving a
+  change reaching 1,000 clusters of one workspace took 8% longer. Where each scope splits is found
+  in one walk of its grants: each depth is told by how many grants are above it and a sum of their
+  positions, mixed, and those above are keyed only where another depth's are told alike, as keyed
+  at every depth, a change reaching 2,000 clusters under a chain of 30 workspaces took 2.8 s,
+  against 1.2 s under one. Where no constraint is configured and no deny or exemption is on a
+  scope's path, what the grants above a split scope prove of a grant of no condition, alone, holds
+  on every scope sharing them (`baseProof`): such a grant counts only grants held for good or until
+  a time, which a scope's own grants never take from nor end sooner, and found of the kinds held so
+  alone (`alwaysFor`), it reads no condition. A grant they don't prove, or one under a condition,
+  which reads conditions as it goes, is decided on the scope's own grants, so what a scope's own
+  grant lets the actor hand on it hands on there alone. Decided on each, adding a member to a group
+  granted a role of 1,000 permissions on each of 1,000 clusters, by an actor holding it on the
+  tenant and another role on each cluster, took 4.4 s, against 0.15 s without those; and proved of
+  every kind above each of 50 workspaces, beside conditional grants of 300 roles of 1,000
+  permissions on the tenant, a change reaching 300 of their clusters took 15.7 s, where it takes
+  1.4 s. How long the grants giving a
   permission on a type last, and give the power to change grants there, is found once for each read
   of conditions, the unconditional ones together, and of the power the others by condition
   (`givenFor`, `powersFor`), so `heldFor` and `under` under another condition look it up rather than
