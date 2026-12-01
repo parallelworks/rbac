@@ -2660,7 +2660,9 @@ func (au authority) readFrom(ends []ending, left []Role, latest func(Role) time.
 		pending[role] = true
 	}
 	looked := map[Permission]bool{}
-	gone, spent, kept := 0, 0, 0
+	// What the walk costs, against which what it keeps is bounded: the roles it maps, each
+	// permission it visits and each role it looks up.
+	gone, spent, kept := 0, len(walk), 0
 	for j, e := range ends {
 		for ; gone < len(walk) && latest(walk[gone]).Before(e.until); gone++ {
 			delete(pending, walk[gone])
@@ -2669,6 +2671,7 @@ func (au authority) readFrom(ends []ending, left []Role, latest func(Role) time.
 			break
 		}
 		for p := range ask(j) {
+			spent++
 			if looked[p] {
 				continue
 			}
@@ -2697,13 +2700,16 @@ func (au authority) readFrom(ends []ending, left []Role, latest func(Role) time.
 		}
 		// Those still left were asked about every permission e asks, here or for a sooner end, and
 		// give none: kept for e's role, as the direct path keeps them, so another scope granting it
-		// beside other roles walks them no more, where the walk looked up at least as many roles as
-		// that keeps. Kept only for the ends together, where a group was granted other roles on each
-		// of 1,000 clusters, roles of more permissions than asked, 300 giving what was asked and 300
-		// giving nothing asked, had each walk every asked permission's 300 roles, 13.7 s, where one
-		// granted the same roles on each took 1.3 s; kept whatever the walk cost, an Apply granting
-		// 1,000 roles beside 300 roles giving nothing asked, its walk looking up next to nothing,
-		// kept 300,000 and took a fifth longer.
+		// beside other roles walks them no more, where the walk cost at least as much as that keeps.
+		// Kept only for the ends together, where a group was granted other roles on each of 1,000
+		// clusters, roles of more permissions than asked, 300 giving what was asked and 300 giving
+		// nothing asked, had each walk every asked permission's 300 roles, 13.7 s, where one granted
+		// the same roles on each took 1.3 s; kept whatever the walk cost, an Apply granting 1,000
+		// roles beside 300 roles giving nothing asked, its walk looking up next to nothing, kept
+		// 300,000 and took a fifth longer. Bounded by the roles it looked up alone, a walk finding
+		// none of those roles among the givers of the 1,000 permissions each scope's roles asked kept
+		// nothing, and the change, with 300 giving nothing asked beside 300 giving what was asked,
+		// took 3.8 s, against 1.5 s without them.
 		if keep && len(pending) > 0 && spent >= kept+len(pending) {
 			for role := range pending {
 				gv.givesNothing(role, e.def.ID)
