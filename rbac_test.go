@@ -6332,6 +6332,253 @@ func TestOnChangeErrorRollsBack(t *testing.T) {
 	}
 }
 
+// Under WithTx, OnChange leaving a query's rows open on the change's transaction, as an early
+// return or a panic recovered can, has PostgreSQL's connection refuse to roll the change's
+// savepoint back, or release it: the change returned the hook's veto, or the refusal alone, and
+// left its writes in the host's transaction, which committed them, against Config.OnChange's word.
+// It says the host's transaction must be rolled back (ErrRollback). The other hooks are asked
+// before the savepoint begins, so one leaving rows open fails it with nothing begun, and the change
+// says nothing of rolling back.
+func TestAChangeWhoseHookLeavesRowsOpenOnTheHostsTransactionSaysToRollItBack(t *testing.T) {
+	vetoed := errors.New("vetoed by the host")
+	for _, c := range []struct {
+		name        string
+		hook        func(*rbac.Config, func(context.Context, rbac.DB) error)
+		veto, stand bool
+	}{
+		{"OnChange vetoing", func(c *rbac.Config, open func(context.Context, rbac.DB) error) {
+			c.OnChange = func(ctx context.Context, tx pgx.Tx, _ rbac.ChangeEvent) error { return cmp.Or(open(ctx, tx), vetoed) }
+		}, true, true},
+		{"OnChange allowing", func(c *rbac.Config, open func(context.Context, rbac.DB) error) {
+			c.OnChange = func(ctx context.Context, tx pgx.Tx, _ rbac.ChangeEvent) error { return open(ctx, tx) }
+		}, false, true},
+		{"a constraint removing nothing", func(c *rbac.Config, open func(context.Context, rbac.DB) error) {
+			c.Constraints = []rbac.Constraint{{Name: "open", Deny: func(ctx context.Context, q rbac.DB, _ rbac.ConstraintInput) (bool, error) {
+				return false, open(ctx, q)
+			}}}
+		}, false, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var rows pgx.Rows
+			h := setup(t, func(cfg *rbac.Config) {
+				c.hook(cfg, func(ctx context.Context, q rbac.DB) error {
+					if rows != nil {
+						return nil
+					}
+					var err error
+					if rows, err = q.Query(ctx, `SELECT generate_series(1, 100000)`); err != nil {
+						return err
+					}
+					rows.Next()
+					return nil
+				})
+			})
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+			owner, u := h.as(t, "owner"), h.as(t, "u")
+			tx, err := h.pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+			err = h.authz.WithTx(tx).Apply(ctx, owner, cluster, rbac.Change{Grant: []rbac.Binding{{Role: "cluster.login", Principal: u.Principal}}})
+			if rows == nil {
+				t.Fatal("the hook wasn't asked")
+			}
+			rows.Close()
+			if err == nil || errors.Is(err, rbac.ErrRollback) != c.stand || errors.Is(err, vetoed) != c.veto {
+				t.Errorf("Apply with the hook's rows open: %v", err)
+			}
+			// Where nothing stood, the host's transaction commits nothing of the change.
+			if !c.stand {
+				if err := tx.Commit(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if allowed(t, h, u, login, cluster) {
+					t.Error("the change committed with the host's transaction")
+				}
+			}
+		})
+	}
+}
+
+// unending is a host's handle on its transaction that sends no batches, as hostTx, whose
+// savepoints refuse to end as refuse says, sending nothing, as pgx refuses beside rows left open:
+// "release" their release, and "rollback" their rollback, with their batches failing.
+type unending struct {
+	hostTx
+	refuse string
+}
+
+func (u unending) Begin(ctx context.Context) (pgx.Tx, error) {
+	tx, err := u.hostTx.Begin(ctx)
+	return unendingTx{tx, u.refuse}, err
+}
+
+type unendingTx struct {
+	pgx.Tx
+	refuse string
+}
+
+var errUnended = errors.New("refused to end")
+
+func (u unendingTx) Commit(ctx context.Context) error {
+	if u.refuse == "release" {
+		return errUnended
+	}
+	return u.Tx.Commit(ctx)
+}
+
+func (u unendingTx) Rollback(ctx context.Context) error {
+	if u.refuse == "rollback" {
+		return errUnended
+	}
+	return u.Tx.Rollback(ctx)
+}
+
+func (u unendingTx) SendBatch(ctx context.Context, b *pgx.Batch) pgx.BatchResults {
+	if u.refuse == "rollback" {
+		canceled, cancel := context.WithCancel(ctx)
+		cancel()
+		return u.Tx.SendBatch(canceled, b)
+	}
+	return u.Tx.SendBatch(ctx, b)
+}
+
+// On a host's DB whose Begin gives a savepoint of its transaction, a savepoint the package began
+// that its release or rollback left standing, a read's, a change's or AsOf's, was the call's error
+// alone, or for a read's release, which ends its statement, the release's: the host's transaction
+// went on holding it, with what was set and written there. Each says the host's transaction must
+// be rolled back (ErrRollback).
+func TestASavepointLeftStandingOnAHostsDBSaysToRollItBack(t *testing.T) {
+	h := setup(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	owner, u := h.as(t, "owner"), h.as(t, "u")
+	at := dbNow(t, h)
+	for _, c := range []struct {
+		name, refuse string
+		call         func(*rbac.Authorizer) error
+	}{
+		{"a read whose release is refused", "release", func(a *rbac.Authorizer) error {
+			return second(a.Grants(ctx, "t1", rbac.GrantFilter{Principals: []rbac.Principal{u.Principal}}))
+		}},
+		{"a read whose rollback is refused", "rollback", func(a *rbac.Authorizer) error {
+			return second(a.Grants(ctx, "t1", rbac.GrantFilter{Principals: []rbac.Principal{u.Principal}}))
+		}},
+		{"a change whose release is refused", "release", func(a *rbac.Authorizer) error {
+			return a.Apply(ctx, owner, cluster, rbac.Change{Grant: []rbac.Binding{{Role: "cluster.login", Principal: u.Principal}}})
+		}},
+		// The savepoint refusing the isolation a read of one snapshot sets, which aborts it.
+		{"a read of one snapshot whose rollback is refused", "rollback", func(a *rbac.Authorizer) error {
+			return second(a.Explain(ctx, u, login, cluster))
+		}},
+		{"AsOf, whose rollback is refused", "rollback", func(a *rbac.Authorizer) error {
+			return a.AsOf(ctx, "t1", at, func(*rbac.Authorizer) error { return nil })
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			tx, err := h.pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+			authz, err := rbac.New(unending{hostTx{tx}, c.refuse}, h.cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := c.call(authz); !errors.Is(err, rbac.ErrRollback) || !errors.Is(err, errUnended) {
+				t.Errorf("%v", err)
+			}
+		})
+	}
+}
+
+// failingCommit is a host's DB around a pool, as unbatched, whose transactions run after once their
+// commit fails, as a host's wrapper tracing them does its own work then.
+type failingCommit struct {
+	unbatched
+	after func()
+}
+
+func (f failingCommit) Begin(ctx context.Context) (pgx.Tx, error) {
+	tx, err := f.unbatched.Begin(ctx)
+	return failingCommitTx{tx, f.after}, err
+}
+
+type failingCommitTx struct {
+	pgx.Tx
+	after func()
+}
+
+func (tx failingCommitTx) Commit(ctx context.Context) error {
+	err := tx.Tx.Commit(ctx)
+	if err != nil {
+		tx.after()
+	}
+	return err
+}
+
+// On a host's DB around a pool, a change whose commit PostgreSQL refused, its transaction ended
+// and its connection handed back to the pool, read that connection to tell whether a savepoint
+// stood: another goroutine could be using it by then, which raced the read, and where it had
+// begun a transaction, the change said, as ErrRollback, that a transaction it was in no longer
+// must be rolled back.
+func TestAChangeWhoseCommitIsRefusedOnAHostsPoolDoesntReadTheConnectionItHandedBack(t *testing.T) {
+	pool := pgtest.Open(t, "pool_max_conns=1")
+	h := setupOn(t, pool, func(c *rbac.Config) {
+		c.OnChange = func(ctx context.Context, tx pgx.Tx, _ rbac.ChangeEvent) error {
+			_, err := tx.Exec(ctx, `INSERT INTO refused VALUES (1)`)
+			return err
+		}
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	for _, q := range []string{
+		`CREATE TABLE refused (i int)`,
+		`CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused at commit'; END $$`,
+		`CREATE CONSTRAINT TRIGGER refuse AFTER INSERT ON refused DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION refuse()`,
+	} {
+		if _, err := pool.Exec(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	owner, u := h.as(t, "owner"), h.as(t, "u")
+	// Another goroutine takes the pool's one connection as the commit hands it back, and begins a
+	// transaction on it, which reads nothing, so takes no transaction id, before the change goes on.
+	var wg sync.WaitGroup
+	done := make(chan struct{})
+	defer wg.Wait()
+	defer close(done)
+	var once sync.Once
+	a, err := rbac.New(failingCommit{unbatched{pool}, func() {
+		once.Do(func() {
+			begun := make(chan error, 1)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				tx, err := pool.Begin(ctx)
+				begun <- err
+				if err == nil {
+					<-done
+					_ = tx.Rollback(context.WithoutCancel(ctx))
+				}
+			}()
+			if err := <-begun; err != nil {
+				t.Error(err)
+			}
+		})
+	}}, h.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = a.Apply(ctx, owner, cluster, rbac.Change{Grant: []rbac.Binding{{Role: "cluster.login", Principal: u.Principal}}})
+	var pg *pgconn.PgError
+	if !errors.As(err, &pg) || pg.Message != "refused at commit" || errors.Is(err, rbac.ErrRollback) {
+		t.Errorf("Apply whose commit was refused: %v", err)
+	}
+}
+
 func TestWithTxCommitsWithTheHost(t *testing.T) {
 	h := setup(t)
 	ctx := t.Context()
