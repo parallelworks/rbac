@@ -279,9 +279,9 @@ func lastingSQL(tenant, identity string) string {
 	    x.k IS NOT NULL
 	  FROM bound b LEFT JOIN ends g ON g.k = b.k LEFT JOIN exempted x ON x.k = b.k
 	), lasts(at, exempting, ends) AS (
-	  SELECT coalesce(jsonb_object_agg(k, n), '{}'), coalesce(jsonb_object_agg(k, n) FILTER (WHERE exempts), '{}'),
-	    array_agg(coalesce(e, 'infinity') ORDER BY n)
-	  FROM (SELECT k, e, exempts, row_number() OVER () AS n FROM lasting) l
+	  SELECT coalesce(pg_catalog.jsonb_object_agg(k, n), '{}'), coalesce(pg_catalog.jsonb_object_agg(k, n) FILTER (WHERE exempts), '{}'),
+	    pg_catalog.array_agg(coalesce(e, 'infinity') ORDER BY n)
+	  FROM (SELECT k, e, exempts, pg_catalog.row_number() OVER () AS n FROM lasting) l
 	)`, tenant, identity)
 }
 
@@ -299,8 +299,8 @@ func exemptForGoodSQL(exempt string) string {
 // exempt. Each of the deny's keys is looked up in lasts.
 func exemptUntilSQL(principals, exempt string) string {
 	return fmt.Sprintf(`CASE WHEN NOT %[3]s THEN (
-	  SELECT max(l.ends[(l.exempting ->> x)::int]) FROM lasts l, unnest(%[2]s) AS x
-	  HAVING max(l.ends[(l.exempting ->> x)::int]) < (SELECT max(l.ends[(l.at ->> y)::int]) FROM lasts l, unnest(%[1]s) AS y)) END`,
+	  SELECT pg_catalog.max(l.ends[(l.exempting ->> x)::int]) FROM lasts l, pg_catalog.unnest(%[2]s) AS x
+	  HAVING pg_catalog.max(l.ends[(l.exempting ->> x)::int]) < (SELECT pg_catalog.max(l.ends[(l.at ->> y)::int]) FROM lasts l, pg_catalog.unnest(%[1]s) AS y)) END`,
 		principals, exempt, exemptForGoodSQL(exempt))
 }
 
@@ -311,7 +311,7 @@ func (a *Authorizer) deniesOn(ctx context.Context, q DB, tenant string, binding,
 	if binding != nil && len(binding) == 0 || !ok {
 		return nil, nil
 	}
-	binds := `($3::text[] IS NULL OR ` + keyed("principals", "SELECT unnest($3::text[])") + ` AND NOT ` + keyed("exempt", "SELECT unnest($6::text[])") + `)`
+	binds := `($3::text[] IS NULL OR ` + keyed("principals", "SELECT pg_catalog.unnest($3::text[])") + ` AND NOT ` + keyed("exempt", "SELECT pg_catalog.unnest($6::text[])") + `)`
 	// In the order a check reads them, so Explain names the deny Authorize does.
 	rows, err := a.queryIndexed(ctx, q, byKey("$2", "rbac_denies", "scope", "id, scope, permissions, principals, exempt, condition",
 		`tenant = $1 AND `+bindsIfRead("$4 = ANY(permissions) OR $5 = ANY(permissions)", binds))+`
@@ -540,11 +540,12 @@ func (a *Authorizer) SetDeny(ctx context.Context, actor Subject, on Resource, d 
 			ON CONFLICT (tenant, scope_type, scope_id, id) DO UPDATE SET name = EXCLUDED.name,
 			  principals = EXCLUDED.principals, exempt = EXCLUDED.exempt, permissions = EXCLUDED.permissions,
 			  condition_title = EXCLUDED.condition_title, condition_description = EXCLUDED.condition_description,
-			  condition = EXCLUDED.condition, updated_by = EXCLUDED.updated_by, updated_at = now()
-			WHERE (rbac_denies.name, `+canonicalSQL("rbac_denies.principals")+`, `+canonicalSQL("rbac_denies.exempt")+`,
-			  `+canonicalSQL("rbac_denies.permissions")+`, rbac_denies.condition_title, rbac_denies.condition_description, rbac_denies.condition)
-			  IS DISTINCT FROM (EXCLUDED.name, EXCLUDED.principals, EXCLUDED.exempt, EXCLUDED.permissions,
-			  EXCLUDED.condition_title, EXCLUDED.condition_description, EXCLUDED.condition)
+			  condition = EXCLUDED.condition, updated_by = EXCLUDED.updated_by, updated_at = pg_catalog.now()
+			WHERE (rbac_denies.name, rbac_denies.condition_title, rbac_denies.condition_description, rbac_denies.condition)
+			  IS DISTINCT FROM (EXCLUDED.name, EXCLUDED.condition_title, EXCLUDED.condition_description, EXCLUDED.condition)
+			  OR `+canonicalSQL("rbac_denies.principals")+` OPERATOR(pg_catalog.<>) EXCLUDED.principals
+			  OR `+canonicalSQL("rbac_denies.exempt")+` OPERATOR(pg_catalog.<>) EXCLUDED.exempt
+			  OR `+canonicalSQL("rbac_denies.permissions")+` OPERATOR(pg_catalog.<>) EXCLUDED.permissions
 			RETURNING `+denyColumns,
 			on.Tenant, d.Scope.Type, d.Scope.ID, d.ID, d.Name, keysOf(d.Principals), keysOf(d.Exempt), permissionStrings(d.Permissions),
 			d.Condition.Title, d.Condition.Description, d.Condition.Expression, actorKey(actor.Principal))

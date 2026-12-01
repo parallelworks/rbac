@@ -348,8 +348,8 @@ func (a *Authorizer) customExclusive(ctx context.Context, q DB, tenant string, c
 // a value, and its permissions unnested only where they hold one.
 func customGivenSQL(values string) string {
 	return `SELECT r.id, p.value FROM (
-		    SELECT id, permissions FROM ` + everyCustomRole + ` AND ` + tenantAloneSQL("resource_types") + ` AND permissions && ` + values + `::text[]
-		  ) r CROSS JOIN LATERAL unnest(r.permissions) AS p(value) WHERE p.value = ANY(` + values + `::text[])`
+		    SELECT id, permissions FROM ` + everyCustomRole + ` AND ` + tenantAloneSQL("resource_types") + ` AND permissions OPERATOR(pg_catalog.&&) ` + values + `::text[]
+		  ) r CROSS JOIN LATERAL pg_catalog.unnest(r.permissions) AS p(value) WHERE p.value = ANY(` + values + `::text[])`
 }
 
 // conflicts returns up to limit, or with 0 every, conflict of the identities the seeds reach, as
@@ -469,12 +469,12 @@ func (a *Authorizer) conflictsIn(ctx context.Context, q DB, settings []setting, 
 	// then takes a second for a plan that runs in milliseconds.
 	if err := a.planned(ctx, q, settings, scan, `
 		WITH RECURSIVE `+given.with+`seeds(k) AS (
-		  SELECT unnest($2::text[]) COLLATE "C"
+		  SELECT pg_catalog.unnest($2::text[]) COLLATE "C"
 		  UNION SELECT principal FROM rbac_grants WHERE `+holders+` AND tenant = $1 AND `+given.held+`
 		  UNION SELECT principal FROM rbac_eligibilities WHERE `+holders+` AND tenant = $1 AND `+given.held+`
 		  UNION SELECT principal FROM (`+customRoleRows(given.holders, "rbac_grants", "principal", custom)+`) g
 		  UNION SELECT principal FROM (`+customRoleRows(given.holders, "rbac_eligibilities", "principal", custom)+`) e
-		), `+insideSQL(`ARRAY(SELECT substr(k, 7) FROM seeds WHERE k LIKE 'group:%')`, "$4", "NULL", false)+`,
+		), `+insideSQL(`ARRAY(SELECT pg_catalog.substr(k, 7) FROM seeds WHERE k LIKE 'group:%')`, "$4", "NULL", false)+`,
 		targets(identity) AS (
 		  SELECT k FROM seeds WHERE k NOT LIKE 'group:%' AND k NOT LIKE 'members:%' AND k <> 'public:'
 		  UNION SELECT principal FROM inside
@@ -499,8 +499,8 @@ func (a *Authorizer) conflictsIn(ctx context.Context, q DB, settings []setting, 
 		  ) g
 		  JOIN `+given.pairs+` ON v.role = g.role
 		)
-		SELECT identity, split_part(value, ':', 1), array_agg(DISTINCT value ORDER BY value) FROM held
-		GROUP BY 1, 2 HAVING count(DISTINCT value) > 1 ORDER BY 1, 2`+limited, args...); err != nil {
+		SELECT identity, pg_catalog.split_part(value, ':', 1), pg_catalog.array_agg(DISTINCT value ORDER BY value) FROM held
+		GROUP BY 1, 2 HAVING pg_catalog.count(DISTINCT value) > 1 ORDER BY 1, 2`+limited, args...); err != nil {
 		// Not those read before it failed, which Conflicts would list as if they were all.
 		return nil, err
 	}

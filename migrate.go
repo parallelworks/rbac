@@ -178,7 +178,7 @@ func historyUnwritten(ctx context.Context, tx pgx.Tx, schema string) error {
 		    AND t.tgname = 'rbac_history_pruned' AND t.tgenabled <> 'D')`, schema).Scan(&wrote, &committed, &pruned); err != nil || !wrote || !committed && !pruned {
 		return err
 	}
-	if err := tx.QueryRow(ctx, `SELECT (SELECT coalesce(max(m.version), 0) FROM `+pgx.Identifier{schema, "rbac_migrations"}.Sanitize()+` m) < $1
+	if err := tx.QueryRow(ctx, `SELECT (SELECT coalesce(pg_catalog.max(m.version), 0) FROM `+pgx.Identifier{schema, "rbac_migrations"}.Sanitize()+` m) < $1
 		AND EXISTS (SELECT FROM `+historyTable(schema)+` h WHERE h.txid = pg_catalog.pg_current_xact_id_if_assigned()
 		  AND ($2::boolean OR $3::boolean AND h.entity = 'history' AND h.op = 'prune'))`, historyAltered, committed, pruned).Scan(&wrote); err != nil || !wrote {
 		return err
@@ -205,9 +205,9 @@ func outwaitVacuum(ctx context.Context, tx pgx.Tx, schema string) {
 			JOIN pg_class c ON c.oid = l.relation
 			LEFT JOIN pg_stat_activity a ON a.pid = l.pid
 			WHERE l.locktype = 'relation' AND l.granted AND l.mode = 'ShareUpdateExclusiveLock'
-			  AND l.database = (SELECT d.oid FROM pg_database d WHERE d.datname = current_database())
+			  AND l.database = (SELECT d.oid FROM pg_database d WHERE d.datname = pg_catalog.current_database())
 			  AND c.relnamespace = (SELECT n.oid FROM pg_namespace n WHERE n.nspname = $1)
-			  AND starts_with(c.relname, 'rbac_')
+			  AND pg_catalog.starts_with(c.relname, 'rbac_')
 			  AND l.pid IN (SELECT v.pid FROM pg_stat_progress_vacuum v UNION ALL SELECT z.pid FROM pg_stat_progress_analyze z)
 			  AND coalesce(a.backend_type, 'autovacuum worker') = 'autovacuum worker'
 			ORDER BY 1),
@@ -215,7 +215,7 @@ func outwaitVacuum(ctx context.Context, tx pgx.Tx, schema string) {
 			return err
 		}
 		// Past the deadlock check: only a superuser can set deadlock_timeout lower.
-		if _, err := tx.Exec(ctx, `SELECT set_config('lock_timeout', $1, true)`, milliseconds(time.Duration(deadlock)*time.Millisecond+migrateVacuumWait)); err != nil {
+		if _, err := tx.Exec(ctx, `SELECT pg_catalog.set_config('lock_timeout', $1, true)`, milliseconds(time.Duration(deadlock)*time.Millisecond+migrateVacuumWait)); err != nil {
 			return err
 		}
 		for _, name := range held {
@@ -224,7 +224,7 @@ func outwaitVacuum(ctx context.Context, tx pgx.Tx, schema string) {
 				return err
 			})
 		}
-		_, err := tx.Exec(ctx, `SELECT set_config('lock_timeout', $1, true)`, milliseconds(migrateLockWait))
+		_, err := tx.Exec(ctx, `SELECT pg_catalog.set_config('lock_timeout', $1, true)`, milliseconds(migrateLockWait))
 		return err
 	})
 }
@@ -575,7 +575,7 @@ func migrateOnce(ctx context.Context, db DB, gaveWay bool) (own, more bool, err 
 		// back whatever was stored: history would record it, and no export could chain it, so every
 		// export would stop there.
 		var encoding string
-		if err := tx.QueryRow(ctx, `SELECT current_setting('server_encoding')`).Scan(&encoding); err != nil {
+		if err := tx.QueryRow(ctx, `SELECT pg_catalog.current_setting('server_encoding')`).Scan(&encoding); err != nil {
 			return err
 		}
 		if encoding != "UTF8" {
@@ -615,18 +615,18 @@ func migrateOnce(ctx context.Context, db DB, gaveWay bool) (own, more bool, err 
 		}
 		if _, err := tx.Exec(ctx, `CREATE TABLE IF NOT EXISTS rbac_migrations (
 			version    integer     PRIMARY KEY,
-			applied_at timestamptz NOT NULL DEFAULT now())`); err != nil {
+			applied_at timestamptz NOT NULL DEFAULT pg_catalog.now())`); err != nil {
 			return err
 		}
 		var applied int
-		if err := tx.QueryRow(ctx, `SELECT coalesce(max(version), 0) FROM rbac_migrations`).Scan(&applied); err != nil {
+		if err := tx.QueryRow(ctx, `SELECT coalesce(pg_catalog.max(version), 0) FROM rbac_migrations`).Scan(&applied); err != nil {
 			return err
 		}
 		// From here, a lock it waits for is one the tables' readers and writers can hold. Bounded only
 		// in a transaction of its own, where giving way frees what it holds, and where the setting
 		// ends with it.
 		if own {
-			if _, err := tx.Exec(ctx, `SELECT set_config('lock_timeout', $1, true)`, milliseconds(migrateLockWait)); err != nil {
+			if _, err := tx.Exec(ctx, `SELECT pg_catalog.set_config('lock_timeout', $1, true)`, milliseconds(migrateLockWait)); err != nil {
 				return err
 			}
 		}
@@ -679,7 +679,7 @@ func migrateOnce(ctx context.Context, db DB, gaveWay bool) (own, more bool, err 
 		if standard {
 			return nil
 		}
-		_, err = tx.Exec(ctx, `SELECT set_config('standard_conforming_strings', $1, true)`, conforming)
+		_, err = tx.Exec(ctx, `SELECT pg_catalog.set_config('standard_conforming_strings', $1, true)`, conforming)
 		return err
 	})
 	return own, more, err

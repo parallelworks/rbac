@@ -921,11 +921,11 @@ func (a *Authorizer) valuesOfAll(ctx context.Context, q DB, tenant string, ident
 	// past JIT's thresholds.
 	if err := a.planned(ctx, q, a.unjitted(), scan, `
 		WITH idents AS MATERIALIZED (
-		  SELECT t.identity, ks.keys, ks.bound, ks.exempted FROM (SELECT unnest($2::text[]) COLLATE "C" AS identity) t
+		  SELECT t.identity, ks.keys, ks.bound, ks.exempted FROM (SELECT pg_catalog.unnest($2::text[]) COLLATE "C" AS identity) t
 		  CROSS JOIN LATERAL (WITH RECURSIVE `+keysSQL("$1::text", "t.identity", "$3")+`
 		    SELECT ARRAY(SELECT k FROM keys) AS keys, ARRAY(SELECT k FROM bound) AS bound, ARRAY(SELECT k FROM exempted) AS exempted) ks
 		), held AS (
-		  SELECT g.* FROM (SELECT DISTINCT unnest(keys) AS k FROM idents) k CROSS JOIN LATERAL (
+		  SELECT g.* FROM (SELECT DISTINCT pg_catalog.unnest(keys) AS k FROM idents) k CROSS JOIN LATERAL (
 		    SELECT id::text, principal, role, expires_at, condition FROM rbac_grants
 		    WHERE tenant = $1 AND principal = k.k AND scope = 'tenant:' || $1 AND (expires_at IS NULL OR expires_at > $3) OFFSET 0) g
 		)
@@ -934,7 +934,7 @@ func (a *Authorizer) valuesOfAll(ctx context.Context, q DB, tenant string, ident
 		SELECT 1, id, principal, role, expires_at, condition, NULL, NULL, NULL, false, false, '', '' FROM held
 		UNION ALL
 		SELECT 2, id, '', '', NULL, condition, permissions, principals, exempt, false, false, '', '' FROM rbac_denies
-		WHERE tenant = $1 AND scope = 'tenant:' || $1 AND `+keyed("principals", "SELECT unnest(bound) FROM idents")+`
+		WHERE tenant = $1 AND scope = 'tenant:' || $1 AND `+keyed("principals", "SELECT pg_catalog.unnest(bound) FROM idents")+`
 		UNION ALL
 		SELECT 3, id, '', '', NULL, '', permissions, resource_types, grantable_roles, privileged, public, name, description
 		FROM (`+byKey(namedCustom("SELECT role FROM held"), "rbac_roles", "id", roleColumns, "tenant = $1")+`) r
@@ -1256,7 +1256,7 @@ func (a *Authorizer) standingSQL(groups, now string) string {
 // joined to it, reads.
 func insideWith(groups, now, principals string, standing bool, guest, join string) string {
 	return fmt.Sprintf(`down(root, id) AS (
-		  SELECT g, g COLLATE "C" FROM unnest(%[1]s::text[]) AS g
+		  SELECT g, g COLLATE "C" FROM pg_catalog.unnest(%[1]s::text[]) AS g
 		  UNION
 		  SELECT d.root, m.principal_id FROM down d CROSS JOIN LATERAL (
 		    SELECT principal_id FROM rbac_members WHERE tenant = $1 AND `+groupsIn("d.id")+`
@@ -1421,7 +1421,7 @@ func (a *Authorizer) reachable(ctx context.Context, s Subject, p Permission, ten
 		rows, err := query(ctx, a.db, `
 			WITH held AS MATERIALIZED (`+a.heldByType("$5", "$2", "$3", givingCustomSQL(custom, "$1", "$8", "$9", "keyed.k"), past, "g.scope, g.conditional, g.role, g.principal", `
 			  g.tenant = $1 AND (g.expires_at IS NULL OR g.expires_at > $4)`)+`)
-			SELECT scope, bool_and(conditional) FROM held
+			SELECT scope, pg_catalog.bool_and(conditional) FROM held
 			WHERE `+marked+`role = ANY(`+givingSQL("$3", "$1", "$8", "$9", custom, namedCustom("SELECT role FROM held"), false, alone)+`)
 			  AND (principal <> $6 OR role = ANY(`+givingSQL("$7", "$1", "$8", "$9", custom, "$10", true, alone)+`))
 			  AND (`+narrowKey("principal")+` OR role = ANY(`+givingSQL("$11", "$1", "$8", "$9", custom, "$12", false, alone)+`))
@@ -1472,8 +1472,8 @@ func (a *Authorizer) reachable(ctx context.Context, s Subject, p Permission, ten
 		narrow := countedOf(binding, broad{})
 		wide := slices.DeleteFunc(slices.Clone(binding), func(k string) bool { return slices.Contains(narrow, k) })
 		rows, err := a.queryIndexed(ctx, a.db, `
-			SELECT scope, bool_or(condition = '') FROM (`+bindingDenies("$1", "$2", "$3", "$7", "scope, condition, exempt, permissions", a.history)+`) d
-			WHERE `+bindsIfRead("$4 = ANY(permissions) OR $5 = ANY(permissions)", "NOT "+keyed("exempt", "SELECT unnest($6::text[])"))+`
+			SELECT scope, pg_catalog.bool_or(condition = '') FROM (`+bindingDenies("$1", "$2", "$3", "$7", "scope, condition, exempt, permissions", a.history)+`) d
+			WHERE `+bindsIfRead("$4 = ANY(permissions) OR $5 = ANY(permissions)", "NOT "+keyed("exempt", "SELECT pg_catalog.unnest($6::text[])"))+`
 			GROUP BY scope ORDER BY scope`,
 			tenant, reaching, narrow, perm, wildcard, exempting(keys, s), wide)
 		if err != nil {
@@ -1615,7 +1615,7 @@ func (a *Authorizer) Filter(ctx context.Context, s Subject, p Permission, tenant
 			bindingDenies(arg(1)+"::text", types, keys("SELECT k FROM bound WHERE "+narrow), keys("SELECT k FROM bound WHERE NOT ("+narrow+")"),
 				"scope, exempt, permissions", a.history),
 			bindsIfRead(fmt.Sprintf("%s::text = ANY(d.permissions) OR %s::text = ANY(d.permissions)", arg(14), arg(15)),
-				"NOT "+keyed("d.exempt", "SELECT unnest("+keys("SELECT k FROM exempted")+")")))
+				"NOT "+keyed("d.exempt", "SELECT pg_catalog.unnest("+keys("SELECT k FROM exempted")+")")))
 	}
 	// The grants' tenant is an argument of its own: the host's tenant column needn't be text,
 	// and one argument can't take two types. The grants overlap the path, which the host's GIN
@@ -1641,7 +1641,7 @@ func (a *Authorizer) Filter(ctx context.Context, s Subject, p Permission, tenant
 	// A row's own key is its path's first, at the array's lower bound: an array can start from any
 	// subscript, and one stored from 0 holds its second key, a container's, at 1, which no deny or
 	// grant on a resource of the type names.
-	own := fmt.Sprintf(`(%[1]s)[array_lower(%[1]s, 1)] COLLATE "default"`, cols.Path)
+	own := fmt.Sprintf(`(%[1]s)[pg_catalog.array_lower(%[1]s, 1)] COLLATE "default"`, cols.Path)
 	// A row is of the type when its own key starts with the type and a colon, which no type holds:
 	// starts_with compares bytes in any deterministic collation, as the default one is, while the
 	// keys of a type sort from `type:` to before `type;` only in the C collation. A grant on a
@@ -1655,7 +1655,7 @@ func (a *Authorizer) Filter(ctx context.Context, s Subject, p Permission, tenant
 	// another type has none, so its lookup is unknown rather than false, and the row is left out. IS
 	// FALSE, which the planner counts as it counts NOT, keeps the condition false there, not unknown,
 	// for a host that selects it as a column.
-	typed := fmt.Sprintf(`CASE WHEN starts_with(%s, %s::text || ':') THEN %s END`, own, arg(9), cols.Path)
+	typed := fmt.Sprintf(`CASE WHEN pg_catalog.starts_with(%s, %s::text || ':') THEN %s END`, own, arg(9), cols.Path)
 	var deniedByKey string
 	if !a.contains(resourceType) {
 		denied = slices.DeleteFunc(denied, func(t string) bool { return t == resourceType })
@@ -1698,7 +1698,7 @@ func (a *Authorizer) Filter(ctx context.Context, s Subject, p Permission, tenant
 		return Predicate{}, err
 	}
 	overlap := "ARRAY(" + grants(arg(5)) + ")"
-	reached := fmt.Sprintf(`(%[1]s && %[2]s AND %[1]s && (%[2]s COLLATE "default"))`, cols.Path, overlap)
+	reached := fmt.Sprintf(`(%[1]s OPERATOR(pg_catalog.&&) %[2]s AND %[1]s OPERATOR(pg_catalog.&&) (%[2]s COLLATE "default"))`, cols.Path, overlap)
 	switch {
 	// Past a few on resources of the type no index serves the condition, so the overlap would
 	// compare every row of the tenant with each grant on containers: past a few of those too, each
@@ -1707,7 +1707,7 @@ func (a *Authorizer) Filter(ctx context.Context, s Subject, p Permission, tenant
 		reached = keyed(cols.Path, grants(arg(5)))
 	case resources > maxOverlap:
 		above = denied
-		reached = fmt.Sprintf(`(%[4]s IN (%[3]s) OR %[1]s && %[2]s AND %[1]s && (%[2]s COLLATE "default"))`,
+		reached = fmt.Sprintf(`(%[4]s IN (%[3]s) OR %[1]s OPERATOR(pg_catalog.&&) %[2]s AND %[1]s OPERATOR(pg_catalog.&&) (%[2]s COLLATE "default"))`,
 			cols.Path, overlap, grants("ARRAY["+arg(9)+"::text]"), own)
 	}
 	pred := Predicate{
@@ -1756,7 +1756,7 @@ func (a *Authorizer) Filter(ctx context.Context, s Subject, p Permission, tenant
 // principal's versions as a large share, it read every version on a type's scopes in the tenant by
 // history's index of scopes, the members' too, to find the public's few.
 func (a *Authorizer) byType(types, cols, where string) string {
-	return fmt.Sprintf(`SELECT %[2]s FROM unnest(%[1]s::text[]) AS t(t) CROSS JOIN LATERAL (
+	return fmt.Sprintf(`SELECT %[2]s FROM pg_catalog.unnest(%[1]s::text[]) AS t(t) CROSS JOIN LATERAL (
 		SELECT %[2]s FROM rbac_grants g WHERE %[3]s AND %[4]s OFFSET 0) g`, types, cols, where, a.ofType())
 }
 
@@ -1791,7 +1791,7 @@ func (a *Authorizer) heldByType(types, principals, roles, custom string, past pa
 		held += " OFFSET 0"
 	} else {
 		byRole := func(givers string) string {
-			return fmt.Sprintf(`SELECT %[1]s FROM unnest(%[2]s::text[]) AS r(r) CROSS JOIN LATERAL (%[3]s AND g.role = r.r OFFSET 0) g`, cols, givers, held)
+			return fmt.Sprintf(`SELECT %[1]s FROM pg_catalog.unnest(%[2]s::text[]) AS r(r) CROSS JOIN LATERAL (%[3]s AND g.role = r.r OFFSET 0) g`, cols, givers, held)
 		}
 		given := byRole(roles)
 		switch {
@@ -1800,9 +1800,9 @@ func (a *Authorizer) heldByType(types, principals, roles, custom string, past pa
 				// The custom roles' first, so a key holding that many reads no built-in role's, as it
 				// would be read again.
 				given = fmt.Sprintf(`WITH every AS MATERIALIZED (%[2]s%[3]s LIMIT %[4]d)
-					SELECT * FROM (%[1]s) g WHERE (SELECT count(*) FROM every) < %[4]d
-					UNION ALL SELECT * FROM every WHERE (SELECT count(*) FROM every) < %[4]d
-					UNION ALL SELECT e.* FROM (SELECT) x LEFT JOIN every e ON false WHERE (SELECT count(*) FROM every) = %[4]d`,
+					SELECT * FROM (%[1]s) g WHERE (SELECT pg_catalog.count(*) FROM every) < %[4]d
+					UNION ALL SELECT * FROM every WHERE (SELECT pg_catalog.count(*) FROM every) < %[4]d
+					UNION ALL SELECT e.* FROM (SELECT) x LEFT JOIN every e ON false WHERE (SELECT pg_catalog.count(*) FROM every) = %[4]d`,
 					given, held, a.customOnly("g.role"), heldByScope)
 			}
 		case custom == "":
@@ -1814,10 +1814,10 @@ func (a *Authorizer) heldByType(types, principals, roles, custom string, past pa
 		// Each arm runs only where its count holds, which reads few once, so a key's grants are read
 		// one way, once.
 		first := scopeBound(roles + "::text[]")
-		held = fmt.Sprintf(`WITH few AS MATERIALIZED (%[1]s LIMIT %[3]s) SELECT * FROM few WHERE (SELECT count(*) FROM few) < %[3]s
-			UNION ALL SELECT * FROM (%[2]s) g WHERE (SELECT count(*) FROM few) = %[3]s`, held, given, first)
+		held = fmt.Sprintf(`WITH few AS MATERIALIZED (%[1]s LIMIT %[3]s) SELECT * FROM few WHERE (SELECT pg_catalog.count(*) FROM few) < %[3]s
+			UNION ALL SELECT * FROM (%[2]s) g WHERE (SELECT pg_catalog.count(*) FROM few) = %[3]s`, held, given, first)
 	}
-	return fmt.Sprintf(`SELECT %[2]s FROM unnest(%[1]s::text[]) AS t(t) CROSS JOIN unnest(%[3]s::text[]) AS keyed(k) CROSS JOIN LATERAL (
+	return fmt.Sprintf(`SELECT %[2]s FROM pg_catalog.unnest(%[1]s::text[]) AS t(t) CROSS JOIN pg_catalog.unnest(%[3]s::text[]) AS keyed(k) CROSS JOIN LATERAL (
 		%[4]s) g`, types, cols, principals, held)
 }
 
@@ -1856,13 +1856,13 @@ const (
 // way, once: few and more read every as far as each needs, which reads each grant by the scope
 // once.
 func byScopeOrRole(given string, byRole func(givers string) string, first, givers string) string {
-	return fmt.Sprintf(`WITH every AS MATERIALIZED (%[1]s), few AS MATERIALIZED (SELECT * FROM every LIMIT %[3]s), giving(r) AS MATERIALIZED (SELECT CASE WHEN (SELECT count(DISTINCT role) FROM few) <= %[7]d THEN %[4]s END),
+	return fmt.Sprintf(`WITH every AS MATERIALIZED (%[1]s), few AS MATERIALIZED (SELECT * FROM every LIMIT %[3]s), giving(r) AS MATERIALIZED (SELECT CASE WHEN (SELECT pg_catalog.count(DISTINCT role) FROM few) <= %[7]d THEN %[4]s END),
 		bound(n) AS MATERIALIZED (SELECT CASE WHEN r IS NULL THEN %[6]d ELSE %[5]s END FROM giving), more AS MATERIALIZED (SELECT * FROM every LIMIT (SELECT n FROM bound))
-		SELECT * FROM few WHERE (SELECT count(*) FROM few) < %[3]s
-		UNION ALL SELECT * FROM more WHERE CASE WHEN (SELECT count(*) FROM few) = %[3]s THEN CASE WHEN (SELECT n FROM bound) > %[3]s
-		  THEN (SELECT count(*) FROM more) < (SELECT n FROM bound) END END
-		UNION ALL SELECT * FROM (%[2]s) g WHERE CASE WHEN (SELECT count(*) FROM few) = %[3]s THEN CASE WHEN (SELECT n FROM bound) > %[3]s
-		  THEN (SELECT count(*) FROM more) = (SELECT n FROM bound) ELSE true END END`,
+		SELECT * FROM few WHERE (SELECT pg_catalog.count(*) FROM few) < %[3]s
+		UNION ALL SELECT * FROM more WHERE CASE WHEN (SELECT pg_catalog.count(*) FROM few) = %[3]s THEN CASE WHEN (SELECT n FROM bound) > %[3]s
+		  THEN (SELECT pg_catalog.count(*) FROM more) < (SELECT n FROM bound) END END
+		UNION ALL SELECT * FROM (%[2]s) g WHERE CASE WHEN (SELECT pg_catalog.count(*) FROM few) = %[3]s THEN CASE WHEN (SELECT n FROM bound) > %[3]s
+		  THEN (SELECT pg_catalog.count(*) FROM more) = (SELECT n FROM bound) ELSE true END END`,
 		given, byRole("(SELECT r FROM giving)"), first, givers, scopeBound("r"), math.MaxInt64, scannedRoles())
 }
 
@@ -1870,7 +1870,7 @@ func byScopeOrRole(given string, byRole func(givers string) string, first, giver
 // scope before they read them a role at a time, for the roles in the array roles: heldByScope, or
 // heldPerRole for each role where that is more.
 func scopeBound(roles string) string {
-	return fmt.Sprintf("greatest(%d, %d * coalesce(cardinality(%s), 0))", heldByScope, heldPerRole, roles)
+	return fmt.Sprintf("greatest(%d, %d * coalesce(pg_catalog.cardinality(%s), 0))", heldByScope, heldPerRole, roles)
 }
 
 // heldByScope is how many grants of a key on scopes of a type heldByType reads by the scope, of any
@@ -1886,7 +1886,7 @@ var heldPerRole = 4
 // ofType is SQL for whether a grant g's scope is of the type t.t, as byType tests it.
 func (a *Authorizer) ofType() string {
 	if a.history != "" {
-		return "split_part(g.scope, ':', 1) = t.t"
+		return "pg_catalog.split_part(g.scope, ':', 1) = t.t"
 	}
 	return ofType("g.scope")
 }
@@ -1909,10 +1909,10 @@ func (a *Authorizer) broadOn(principal string) string {
 	custom := givingCustomSQL(true, "$1", "$2", "$3", principal)
 	given := fmt.Sprintf(`SELECT g.role FROM rbac_grants g WHERE %s%s AND %s`, where, a.customOnly("g.role"), a.ofType())
 	byRole := func(givers string) string {
-		return fmt.Sprintf(`SELECT r.r AS role FROM unnest(%s) AS r(r) WHERE EXISTS (SELECT FROM rbac_grants g WHERE %s AND g.role = r.r AND %s)`,
+		return fmt.Sprintf(`SELECT r.r AS role FROM pg_catalog.unnest(%s) AS r(r) WHERE EXISTS (SELECT FROM rbac_grants g WHERE %s AND g.role = r.r AND %s)`,
 			givers, where, a.ofType())
 	}
-	return fmt.Sprintf(`SELECT g.role FROM unnest($4::text[]) AS t(t) CROSS JOIN LATERAL (%s) g`,
+	return fmt.Sprintf(`SELECT g.role FROM pg_catalog.unnest($4::text[]) AS t(t) CROSS JOIN LATERAL (%s) g`,
 		byScopeOrRole(given, byRole, fmt.Sprint(heldByScope), custom))
 }
 
@@ -1923,9 +1923,9 @@ func (a *Authorizer) broadFew() func(principal string) string {
 		return nil
 	}
 	return func(principal string) string {
-		return fmt.Sprintf(`SELECT g.role FROM unnest($4::text[]) AS t(t) CROSS JOIN LATERAL (WITH few AS MATERIALIZED (SELECT g.role FROM rbac_grants g
+		return fmt.Sprintf(`SELECT g.role FROM pg_catalog.unnest($4::text[]) AS t(t) CROSS JOIN LATERAL (WITH few AS MATERIALIZED (SELECT g.role FROM rbac_grants g
 			WHERE g.tenant = $1 AND g.principal = %[1]s%[2]s AND %[3]s LIMIT %[4]d)
-			SELECT * FROM few WHERE (SELECT count(*) FROM few) < %[4]d UNION ALL SELECT NULL WHERE (SELECT count(*) FROM few) = %[4]d) g`,
+			SELECT * FROM few WHERE (SELECT pg_catalog.count(*) FROM few) < %[4]d UNION ALL SELECT NULL WHERE (SELECT pg_catalog.count(*) FROM few) = %[4]d) g`,
 			principal, a.customOnly("g.role"), a.ofType(), heldByScope)
 	}
 }
@@ -1957,7 +1957,7 @@ func (a *Authorizer) customOnly(col string) string {
 // a key once, as a path and a sorted, compacted list do, or reads them through = ANY, EXISTS or
 // DISTINCT, which a repeat changes nothing in.
 func byKey(keys, table, col, cols, where string) string {
-	return fmt.Sprintf(`SELECT r.* FROM unnest(%[1]s::text[]) AS keyed(k) CROSS JOIN LATERAL (
+	return fmt.Sprintf(`SELECT r.* FROM pg_catalog.unnest(%[1]s::text[]) AS keyed(k) CROSS JOIN LATERAL (
 		SELECT %[4]s FROM %[2]s WHERE (%[5]s) AND %[3]s = keyed.k OFFSET 0) r`, keys, table, col, cols, where)
 }
 
@@ -1977,7 +1977,7 @@ func byKey(keys, table, col, cols, where string) string {
 // selected twice.
 func bindingDenies(tenant, types, narrow, broad, cols, history string) string {
 	ofTypes := func(table, cols, where, then string) string {
-		return `SELECT d.* FROM unnest(` + types + `::text[]) AS t(t) CROSS JOIN LATERAL (SELECT ` + cols + ` FROM ` + table + `
+		return `SELECT d.* FROM pg_catalog.unnest(` + types + `::text[]) AS t(t) CROSS JOIN LATERAL (SELECT ` + cols + ` FROM ` + table + `
 			WHERE tenant = ` + tenant + ` AND ` + where + ` ` + then + `) d`
 	}
 	// Each type's in the order of its range of scopes, which the index of scopes reads in that order,
@@ -2000,13 +2000,13 @@ func bindingDenies(tenant, types, narrow, broad, cols, history string) string {
 		return `SELECT ` + cols + ` FROM (SELECT ` + cols + `, scope_type AS of_type FROM rbac_denies WHERE ` + namingIn(tenant, "principals", keys) +
 			` OFFSET 0) n WHERE of_type = ANY(` + types + `::text[])`
 	}
-	return fmt.Sprintf(`WITH typed(few) AS MATERIALIZED (SELECT count(*) < %[3]d FROM (%[4]s LIMIT %[3]d) c)
+	return fmt.Sprintf(`WITH typed(few) AS MATERIALIZED (SELECT pg_catalog.count(*) < %[3]d FROM (%[4]s LIMIT %[3]d) c)
 		%[1]s
 		UNION ALL
 		%[2]s AND NOT (SELECT few FROM typed)
 		UNION ALL
 		SELECT * FROM (%[5]s) d WHERE (SELECT few FROM typed)`,
-		named(narrow), named(broad), manyTypedDenies, counted, ofTypes("rbac_denies", cols, "principals && "+broad+"::text[] AND "+typed, then))
+		named(narrow), named(broad), manyTypedDenies, counted, ofTypes("rbac_denies", cols, "principals OPERATOR(pg_catalog.&&) "+broad+"::text[] AND "+typed, then))
 }
 
 // manyTypedDenies is how many denies on scopes of the types a list reads bindingDenies reads by type
@@ -2030,7 +2030,7 @@ func ofType(col string) string {
 // A deny's principals and exemptions are matched to a subject's keys so too: an overlap of arrays
 // compares each with every one, so a deny naming hundreds would cost a check of a subject in a
 // thousand groups hundreds of thousands of comparisons, whether or not it binds it.
-func keyed(col, scopes string) string { return keyedWith("jsonb_exists_any", col, scopes) }
+func keyed(col, scopes string) string { return keyedWith("pg_catalog.jsonb_exists_any", col, scopes) }
 
 // bindsIfRead is SQL for whether a deny binds a subject, as binds tests by its keys, where it is one
 // a read reads, as read tests by its permissions or scope: read first, in a CASE, which the planner
@@ -2042,7 +2042,7 @@ func bindsIfRead(read, binds string) string { return "CASE WHEN " + read + " THE
 // the operator `?&`, for whether every one is a scope scopes selects, as those of an empty col are.
 // Each passes over a NULL key.
 func keyedWith(exists, col, scopes string) string {
-	return fmt.Sprintf(`%s((SELECT coalesce(jsonb_object_agg(s, true), '{}') FROM (%s) AS k(s)), %s)`, exists, scopes, col)
+	return fmt.Sprintf(`%s((SELECT coalesce(pg_catalog.jsonb_object_agg(s, true), '{}') FROM (%s) AS k(s)), %s)`, exists, scopes, col)
 }
 
 // maxOverlap is how many grants on resources of a type Filter overlaps with each row's path:
@@ -2076,7 +2076,7 @@ func (a *Authorizer) filterAt(arg func(int) string) string {
 	if a.asOf {
 		return arg(4)
 	}
-	return "greatest(" + arg(4) + "::timestamptz, (SELECT max(until) FROM rbac_expired))"
+	return "greatest(" + arg(4) + "::timestamptz, (SELECT pg_catalog.max(until) FROM rbac_expired))"
 }
 
 // filterHolding is SQL, after the label's test where there is one, and its argument, numbered from
@@ -2100,7 +2100,7 @@ func (a *Authorizer) filterHolding(arg func(int) string, first int, lapses time.
 	}
 	kept, args := "NOT "+expiredAhead, []any(nil)
 	if !lapses.IsZero() {
-		kept, args = kept+" AND coalesce(max(until) < "+arg(first)+"::timestamptz, true)", []any{lapses}
+		kept, args = kept+" AND coalesce(pg_catalog.max(until) < "+arg(first)+"::timestamptz, true)", []any{lapses}
 	}
 	return " AND (SELECT " + kept + " FROM rbac_expired)", args
 }
@@ -2163,17 +2163,17 @@ func (a *Authorizer) grantCounts(ctx context.Context, custom, alone, container, 
 	// read a role at a time at once.
 	count := func(types string, limit int, past pastBound) string {
 		if !custom {
-			return fmt.Sprintf(`(SELECT count(*) FROM (%s LIMIT %d) g)`, a.filterGrants(arg, false, false, past, types), limit)
+			return fmt.Sprintf(`(SELECT pg_catalog.count(*) FROM (%s LIMIT %d) g)`, a.filterGrants(arg, false, false, past, types), limit)
 		}
 		// Counted to the limit, a count is the same whatever a key holding more hides, so only one short
 		// of it, which has read every grant, tests for one: tested first, a subject in 1,000 groups
 		// read every group's grants, 13,070 pages, where to the limit it read 9,110.
-		rest := fmt.Sprintf(`(SELECT count(*) FROM (SELECT FROM held WHERE %s LIMIT %d) g)`, filterCounted(arg, true, alone), limit)
+		rest := fmt.Sprintf(`(SELECT pg_catalog.count(*) FROM (SELECT FROM held WHERE %s LIMIT %d) g)`, filterCounted(arg, true, alone), limit)
 		if past == pastCapped {
 			rest = fmt.Sprintf(`(SELECT CASE WHEN c = %[1]d THEN c WHEN EXISTS (SELECT FROM held WHERE scope IS NULL) THEN -1 ELSE c END FROM (SELECT %[2]s AS c OFFSET 0) c)`, limit, rest)
 		}
 		return fmt.Sprintf(`(WITH held AS MATERIALIZED (%[1]s) SELECT CASE
-			WHEN (SELECT count(*) FROM (SELECT FROM held WHERE %[2]s LIMIT %[4]d) g) = %[4]d THEN %[4]d
+			WHEN (SELECT pg_catalog.count(*) FROM (SELECT FROM held WHERE %[2]s LIMIT %[4]d) g) = %[4]d THEN %[4]d
 			ELSE %[3]s END)`,
 			a.filterHeld(arg, true, past, types), filterCounted(arg, false, false), rest, limit)
 	}
@@ -2433,7 +2433,7 @@ func (a *Authorizer) readHeld(ctx context.Context, q DB, tenant string, s Subjec
 		for i, r := range with.listing {
 			ids[i] = string(r)
 		}
-		customRoles, listing = "listed", `, `+listingSQL(namedCustom("SELECT unnest($9::text[]) AS role"))
+		customRoles, listing = "listed", `, `+listingSQL(namedCustom("SELECT pg_catalog.unnest($9::text[]) AS role"))
 		named = []any{ids}
 	case tenantRoles:
 	}
@@ -2585,13 +2585,13 @@ var readingConditions = func(n int) {}
 // looked up a grant at a time, each was read again for each grant of the principal on the scope.
 func (a *Authorizer) conditionsSQL() string {
 	if a.history != "" {
-		return `SELECT g.condition, array_agg(g.id::text) FROM (SELECT principal, scope, array_agg(id) AS ids
+		return `SELECT g.condition, pg_catalog.array_agg(g.id::text) FROM (SELECT principal, scope, pg_catalog.array_agg(id) AS ids
 		    FROM unnest($1::uuid[], $3::text[], $4::text[]) AS w(id, principal, scope) GROUP BY principal, scope) w
 		  CROSS JOIN LATERAL (SELECT id, condition FROM rbac_grants
 		    WHERE tenant = $2 AND principal = w.principal AND scope = w.scope AND id = ANY(w.ids) OFFSET 0) g
 		GROUP BY g.condition`
 	}
-	return `SELECT g.condition, array_agg(g.id::text) FROM unnest($1::uuid[], $3::text[], $4::text[]) AS w(id, principal, scope)
+	return `SELECT g.condition, pg_catalog.array_agg(g.id::text) FROM unnest($1::uuid[], $3::text[], $4::text[]) AS w(id, principal, scope)
 		  CROSS JOIN LATERAL (SELECT id, tenant, principal, scope, condition FROM rbac_grants WHERE id = w.id OFFSET 0) g
 		WHERE g.tenant = $2 AND g.principal = w.principal AND g.scope = w.scope
 		GROUP BY g.condition`

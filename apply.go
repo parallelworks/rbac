@@ -254,14 +254,14 @@ type standing struct {
 var standSQL = `
 	WITH RECURSIVE ` + insideSQL("$3", "$4", "NULL", false) + `, of(root, principal) AS (
 	  SELECT 'group:' || root, principal FROM inside WHERE $3::text[] IS NOT NULL
-	  UNION SELECT p, p FROM unnest($2::text[]) AS p
+	  UNION SELECT p, p FROM pg_catalog.unnest($2::text[]) AS p
 	), held(m) AS (
-	  SELECT jsonb_object_agg(principal, guest::text || ' ' || suspended::text || ' ' ||
+	  SELECT pg_catalog.jsonb_object_agg(principal, guest::text || ' ' || suspended::text || ' ' ||
 	    coalesce(extract(epoch FROM expires_at)::text, ''))
 	  FROM rbac_memberships WHERE tenant = $1 AND principal = ANY(ARRAY(SELECT principal FROM of))
 	    AND (expires_at IS NULL OR expires_at > $4)
 	)
-	SELECT o.root, array_agg(o.principal || '=' || coalesce((SELECT m FROM held) ->> o.principal, '') ORDER BY o.principal)
+	SELECT o.root, pg_catalog.array_agg(o.principal || '=' || coalesce((SELECT m FROM held) ->> o.principal, '') ORDER BY o.principal)
 	FROM of o WHERE o.root = o.principal OR (SELECT m FROM held) ->> o.principal IS NOT NULL
 	GROUP BY o.root`
 
@@ -480,7 +480,7 @@ func takeLocks(ctx context.Context, tx pgx.Tx, locks ...advisory) error {
 	// which a name read as text would key another lock than a session in UTF8 takes for the same
 	// tables, so their changes would never wait for each other.
 	named := `pg_catalog.convert_to(` + tablesSchema + `, 'UTF8')`
-	b.Queue(`SELECT current_setting('transaction_isolation'), ` + named)
+	b.Queue(`SELECT pg_catalog.current_setting('transaction_isolation'), ` + named)
 	taken := 0
 	if guess != nil {
 		for _, l := range locks {
@@ -3798,7 +3798,10 @@ func (a *Authorizer) upsert(ctx context.Context, tx pgx.Tx, tenant string, actor
 	// conditions changes neither, and the grant is refused below. The statement's snapshot holds a
 	// grant it rewrites as it was, and none it adds: each counted by its id, as the primary key's
 	// index finds it, where a plan made while the table was small read every grant into a hash to
-	// look an EXISTS up in.
+	// look an EXISTS up in. The hash's seed is a bigint, of the types pg_catalog's hashtextextended
+	// takes, here and wherever the package hashes a condition: an overload of other types, as
+	// (text, integer) in any schema on the search_path, would be taken over it, so the statement
+	// matched no index and failed, and conditionsApart told conditions apart by another hash.
 	rows, err := a.queryIndexed(ctx, tx, `
 		INSERT INTO rbac_grants (tenant, scope_type, scope_id, principal_kind, principal_id, role, source, expires_at,
 		  condition_title, condition_description, condition, note, created_by, updated_by)
@@ -3806,13 +3809,13 @@ func (a *Authorizer) upsert(ctx context.Context, tx pgx.Tx, tenant string, actor
 		FROM unnest($2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::timestamptz[],
 		  $10::text[], $11::text[], $12::text[], $13::text[])
 		  AS t(st, si, pk, pi, r, src, e, ct, cd, c, n)
-		ON CONFLICT (tenant, principal, scope, role, source, coalesce(expires_at, 'infinity'), length(condition), hashtextextended(condition, 0))
+		ON CONFLICT (tenant, principal, scope, role, source, coalesce(expires_at, 'infinity'), pg_catalog.length(condition), hashtextextended(condition, 0::bigint))
 		DO UPDATE SET condition_title = EXCLUDED.condition_title, condition_description = EXCLUDED.condition_description,
-		  note = EXCLUDED.note, updated_by = EXCLUDED.updated_by, updated_at = now()
+		  note = EXCLUDED.note, updated_by = EXCLUDED.updated_by, updated_at = pg_catalog.now()
 		WHERE rbac_grants.condition = EXCLUDED.condition
 		  AND (rbac_grants.condition_title, rbac_grants.condition_description, rbac_grants.note)
 		  IS DISTINCT FROM (EXCLUDED.condition_title, EXCLUDED.condition_description, EXCLUDED.note)
-		RETURNING `+grantColumns+`, (SELECT count(*) FROM rbac_grants o WHERE o.id = rbac_grants.id) = 1`,
+		RETURNING `+grantColumns+`, (SELECT pg_catalog.count(*) FROM rbac_grants o WHERE o.id = rbac_grants.id) = 1`,
 		tenant, scopeTypes, scopeIDs, kinds, ids, roles, sources, expires, actorKey(actor), titles, descriptions, conditions, notes)
 	if err != nil {
 		return nil, nil, err
@@ -3845,8 +3848,8 @@ func (a *Authorizer) upsert(ctx context.Context, tx pgx.Tx, tenant string, actor
 			  WITH ORDINALITY AS t(st, si, pk, pi, r, src, e, c, i)
 			WHERE i = ANY($10::bigint[]) AND NOT EXISTS (SELECT FROM rbac_grants g WHERE g.tenant = $1
 			  AND g.principal = t.pk || ':' || t.pi AND g.scope = t.st || ':' || t.si AND g.role = t.r AND g.source = t.src
-			  AND coalesce(g.expires_at, 'infinity') = coalesce(t.e, 'infinity') AND length(g.condition) = length(t.c)
-			  AND hashtextextended(g.condition, 0) = hashtextextended(t.c, 0) AND g.condition = t.c OFFSET 0)
+			  AND coalesce(g.expires_at, 'infinity') = coalesce(t.e, 'infinity') AND pg_catalog.length(g.condition) = pg_catalog.length(t.c)
+			  AND hashtextextended(g.condition, 0::bigint) = hashtextextended(t.c, 0::bigint) AND g.condition = t.c OFFSET 0)
 			ORDER BY i`, tenant, scopeTypes, scopeIDs, kinds, ids, roles, sources, expires, conditions, left)
 		if err != nil {
 			return nil, nil, err
@@ -3903,7 +3906,7 @@ func conditionsApart(ctx context.Context, q DB, grants []Grant) error {
 	}
 	// In a batch (plannedQuery), so the conditions are hashed as stored, in UTF8, whatever
 	// client_encoding a host's DB wrapper sets before each statement.
-	rows, err := plannedQuery(ctx, q, nil, `SELECT length(c), hashtextextended(c COLLATE "C", 0) FROM unnest($1::text[]) WITH ORDINALITY AS t(c, i) ORDER BY i`, conditions)
+	rows, err := plannedQuery(ctx, q, nil, `SELECT pg_catalog.length(c), hashtextextended(c COLLATE "C", 0::bigint) FROM pg_catalog.unnest($1::text[]) WITH ORDINALITY AS t(c, i) ORDER BY i`, conditions)
 	if err != nil {
 		return err
 	}
@@ -4000,7 +4003,7 @@ func (a *Authorizer) conditionsIn(ctx context.Context, tx pgx.Tx, tenant string,
 	// statistics from before the scope's grants grew, or made while the table was small, read every
 	// grant in the table.
 	err := a.planned(ctx, tx, seeking, scan, `
-		SELECT b.scope, b.principal, b.source, g.condition, array_agg(DISTINCT g.role)
+		SELECT b.scope, b.principal, b.source, g.condition, pg_catalog.array_agg(DISTINCT g.role)
 		FROM unnest($2::text[], $3::text[], $4::text[]) AS b(scope, principal, source)
 		CROSS JOIN LATERAL (
 		  SELECT condition, role, source FROM rbac_grants WHERE scope = b.scope AND tenant = $1 AND principal = b.principal
@@ -4106,7 +4109,7 @@ func (a *Authorizer) bounded(ctx context.Context, tx pgx.Tx, tenant string, stor
 	rows, err := a.queryIndexed(ctx, tx, `
 		SELECT t.s, t.p, t.r FROM (SELECT DISTINCT * FROM unnest($2::text[], $3::text[], $4::text[], $8::text[])) AS t(s, p, r, b)
 		CROSS JOIN LATERAL (
-		  SELECT count(*) AS n FROM rbac_grants WHERE tenant = $1 AND scope = t.s AND principal = t.p AND role = t.r
+		  SELECT pg_catalog.count(*) AS n FROM rbac_grants WHERE tenant = $1 AND scope = t.s AND principal = t.p AND role = t.r
 		    AND CASE WHEN source = ANY($7::text[]) THEN source ELSE '' END = t.b AND (expires_at IS NULL OR expires_at > $5)) g
 		WHERE g.n > $6
 		ORDER BY t.s COLLATE "C", t.p COLLATE "C", t.r COLLATE "C"`,
@@ -4282,15 +4285,15 @@ func (f GrantFilter) sql(history, table, cols, from, order string) (query string
 	case len(scopes) == 0:
 		keys, col, where = "$3", "principal", "$2::text[] IS NULL"
 	case history != "":
-		limit := fmt.Sprintf("%d * cardinality($2::text[])::bigint * cardinality($3::text[])", versionsBySeek)
-		return `WITH counted(few) AS MATERIALIZED (SELECT count(*) < ` + limit + ` FROM (SELECT FROM ` + history + `
+		limit := fmt.Sprintf("%d * pg_catalog.cardinality($2::text[])::bigint * pg_catalog.cardinality($3::text[])", versionsBySeek)
+		return `WITH counted(few) AS MATERIALIZED (SELECT pg_catalog.count(*) < ` + limit + ` FROM (SELECT FROM ` + history + `
 			  WHERE tenant = $1 AND entity = '` + historyEntities[table] + `' AND scope = ANY($2::text[]) LIMIT ` + limit + `) c)
 			SELECT ` + cols + ` FROM (SELECT * FROM (` + byKey(keys, table, col, from, "tenant = $1 AND "+where+" AND (expires_at IS NULL OR expires_at > $4)") + `) s
 			  WHERE (SELECT few FROM counted)
 			UNION ALL
-			SELECT r.* FROM unnest($3::text[]) AS keyed(k)
-			CROSS JOIN (SELECT DISTINCT split_part(s.k, ':', 1) FROM unnest($2::text[]) AS s(k)) AS t(t) CROSS JOIN LATERAL (
-			SELECT ` + from + ` FROM ` + table + ` WHERE tenant = $1 AND principal = keyed.k AND split_part(scope, ':', 1) = t.t
+			SELECT r.* FROM pg_catalog.unnest($3::text[]) AS keyed(k)
+			CROSS JOIN (SELECT DISTINCT pg_catalog.split_part(s.k, ':', 1) FROM pg_catalog.unnest($2::text[]) AS s(k)) AS t(t) CROSS JOIN LATERAL (
+			SELECT ` + from + ` FROM ` + table + ` WHERE tenant = $1 AND principal = keyed.k AND pg_catalog.split_part(scope, ':', 1) = t.t
 			  AND scope = ANY($2::text[]) AND (expires_at IS NULL OR expires_at > $4) OFFSET 0) r
 			  WHERE NOT (SELECT few FROM counted)) r ORDER BY ` + order, scopes, principals
 	}
@@ -4519,8 +4522,8 @@ func (a *Authorizer) DeletePrincipalEverywhere(ctx context.Context, actor, p Pri
 				UNION SELECT tenant FROM rbac_eligibilities WHERE principal = $1
 				UNION SELECT tenant FROM rbac_memberships WHERE principal = $1
 				UNION (SELECT tenant FROM rbac_members WHERE principal = ANY(ARRAY[$1::text]) ORDER BY principal, tenant)
-				UNION SELECT tenant FROM rbac_eligibilities WHERE ctid >= '(0,0)' AND approvers @> ARRAY[$1::text]
-				UNION SELECT tenant FROM rbac_denies WHERE ctid >= '(0,0)' AND exempt @> ARRAY[$1::text] ORDER BY tenant LIMIT $2`, p.key(), batch)
+				UNION SELECT tenant FROM rbac_eligibilities WHERE ctid >= '(0,0)' AND approvers OPERATOR(pg_catalog.@>) ARRAY[$1::text]
+				UNION SELECT tenant FROM rbac_denies WHERE ctid >= '(0,0)' AND exempt OPERATOR(pg_catalog.@>) ARRAY[$1::text] ORDER BY tenant LIMIT $2`, p.key(), batch)
 			if err != nil {
 				return err
 			}
@@ -4635,7 +4638,7 @@ func keyCols(order, key string) string {
 // byIDs is SQL selecting cols of the rows of table whose ids are those of the array ids, each looked
 // up on its own.
 func byIDs(ids, table, cols string) string {
-	return `SELECT r.* FROM unnest(` + ids + `) AS keyed(i) CROSS JOIN LATERAL (SELECT ` + cols + ` FROM ` + table + ` WHERE id = keyed.i OFFSET 0) r`
+	return `SELECT r.* FROM pg_catalog.unnest(` + ids + `) AS keyed(i) CROSS JOIN LATERAL (SELECT ` + cols + ` FROM ` + table + ` WHERE id = keyed.i OFFSET 0) r`
 }
 
 // delete removes what del picks in a tenant as actor, by how, once lock holds.
@@ -4773,9 +4776,9 @@ func (a *Authorizer) unapproving(tenant string, keys []string, held []int64, end
 		where, args = "id = ANY($3::bigint[]) AND "+where, append(args, held)
 	}
 	return []statement{
-		removing(a, "rbac_eligibilities", eligibilityColumns, collectEligibilities, ended, where+" AND approvers <@ $2::text[]", args...),
+		removing(a, "rbac_eligibilities", eligibilityColumns, collectEligibilities, ended, where+" AND approvers OPERATOR(pg_catalog.<@) $2::text[]", args...),
 		stmt(collecting(changed, collectEligibilities), `UPDATE rbac_eligibilities SET
-		  approvers = array(SELECT k FROM unnest(approvers) WITH ORDINALITY AS t(k, i) WHERE k <> ALL($2::text[]) ORDER BY i)
+		  approvers = array(SELECT k FROM pg_catalog.unnest(approvers) WITH ORDINALITY AS t(k, i) WHERE k <> ALL($2::text[]) ORDER BY i)
 		WHERE `+where+`
 		RETURNING `+eligibilityColumns, args...),
 	}
@@ -4789,7 +4792,7 @@ func unexempting(tenant string, actor Principal, keys []string, named bool, held
 	// Each found by the keys it names (naming).
 	principals, where := "principals", naming("exempt", "$2")
 	if named {
-		principals = "array(SELECT k FROM unnest(principals) WITH ORDINALITY AS t(k, i) WHERE k <> ALL($2::text[]) ORDER BY i)"
+		principals = "array(SELECT k FROM pg_catalog.unnest(principals) WITH ORDINALITY AS t(k, i) WHERE k <> ALL($2::text[]) ORDER BY i)"
 		where = naming("principals", "$2") + " OR " + where
 	}
 	args := []any{tenant, keys, actorKey(actor)}
@@ -4797,8 +4800,8 @@ func unexempting(tenant string, actor Principal, keys []string, named bool, held
 		where, args = "ctid = ANY($4::tid[]) AND ("+where+")", append(args, held)
 	}
 	return stmt(collecting(changed, collectDenies), `UPDATE rbac_denies SET principals = `+principals+`,
-		  exempt = array(SELECT k FROM unnest(exempt) WITH ORDINALITY AS t(k, i) WHERE k <> ALL($2::text[]) ORDER BY i),
-		  updated_by = $3, updated_at = now()
+		  exempt = array(SELECT k FROM pg_catalog.unnest(exempt) WITH ORDINALITY AS t(k, i) WHERE k <> ALL($2::text[]) ORDER BY i),
+		  updated_by = $3, updated_at = pg_catalog.now()
 		WHERE `+where+`
 		RETURNING `+denyColumns, args...)
 }
@@ -4885,7 +4888,7 @@ func (a *Authorizer) deleteExpired(ctx context.Context) (int64, error) {
 			// It takes no lock, but as a change it reads what committed before it, which only
 			// READ COMMITTED reads: an older snapshot would leave an ended member's newer places.
 			b := &pgx.Batch{}
-			b.Queue(`SELECT current_setting('transaction_isolation')`)
+			b.Queue(`SELECT pg_catalog.current_setting('transaction_isolation')`)
 			if err := locked(tx.SendBatch(ctx, b)); err != nil {
 				return err
 			}
@@ -4915,9 +4918,9 @@ func (a *Authorizer) deleteExpired(ctx context.Context) (int64, error) {
 	// each looked up on its own; places in groups, which have no id, by the version the batch holds.
 	expiring := func(table, key string) func(pgx.Tx) (int64, int64, error) {
 		return statement(`WITH d AS (DELETE FROM ` + table + ` WHERE ` + key + ` = ANY(ARRAY(
-			SELECT ` + key + ` FROM ` + table + ` WHERE expires_at <= least($1, statement_timestamp())
+			SELECT ` + key + ` FROM ` + table + ` WHERE expires_at <= least($1, pg_catalog.statement_timestamp())
 			ORDER BY expires_at LIMIT $2 FOR UPDATE SKIP LOCKED)) RETURNING expires_at), ` + expiredThroughSQL("d") + `
-		SELECT count(*), count(*) FROM d, recorded`)
+		SELECT pg_catalog.count(*), pg_catalog.count(*) FROM d, recorded`)
 	}
 	var total int64
 	for _, batch := range []func(pgx.Tx) (int64, int64, error){
@@ -4953,7 +4956,7 @@ func (a *Authorizer) unmigratedExpiry(ctx context.Context, err error) error {
 		return err
 	}
 	var missing bool
-	if a.db.QueryRow(ctx, `SELECT to_regprocedure('rbac_expired_through(timestamptz)') IS NULL`).Scan(&missing) != nil || !missing {
+	if a.db.QueryRow(ctx, `SELECT pg_catalog.to_regprocedure('rbac_expired_through(timestamptz)') IS NULL`).Scan(&missing) != nil || !missing {
 		return err
 	}
 	return fmt.Errorf("%w: DeleteExpired records the time it deleted by through rbac_expired_through, which 0032_expired_writes makes: migrate first: %w", ErrInvalid, err)
@@ -4973,7 +4976,7 @@ func (a *Authorizer) unmigratedExpiry(ctx context.Context, err error) error {
 func endMemberships(ctx context.Context, tx pgx.Tx, now time.Time) (picked, all int64, err error) {
 	// Ordered, so a generic plan finds the batch by the index of expiries, as deleteExpired's.
 	rows, err := queryByIndexes(ctx, tx, `SELECT tenant, principal FROM rbac_memberships
-		WHERE expires_at <= least($1, statement_timestamp()) ORDER BY expires_at LIMIT $2 FOR UPDATE SKIP LOCKED`, now, expiryBatch)
+		WHERE expires_at <= least($1, pg_catalog.statement_timestamp()) ORDER BY expires_at LIMIT $2 FOR UPDATE SKIP LOCKED`, now, expiryBatch)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -4985,7 +4988,7 @@ func endMemberships(ctx context.Context, tx pgx.Tx, now time.Time) (picked, all 
 	// Those whose every place it now holds: no change can add one while it holds the membership,
 	// as a join holds the membership it joins with.
 	rows, err = queryByIndexes(ctx, tx, `SELECT p.tenant, p.principal FROM unnest($1::text[], $2::text[]) AS p(tenant, principal)
-		WHERE (SELECT count(*) FROM rbac_members m WHERE m.tenant = p.tenant AND m.principal = p.principal) = (SELECT count(*) FROM (
+		WHERE (SELECT pg_catalog.count(*) FROM rbac_members m WHERE m.tenant = p.tenant AND m.principal = p.principal) = (SELECT pg_catalog.count(*) FROM (
 		  SELECT FROM rbac_members m WHERE m.tenant = p.tenant AND m.principal = p.principal FOR UPDATE SKIP LOCKED) held)`,
 		tenants, principals)
 	if err != nil {
@@ -5003,7 +5006,7 @@ func endMemberships(ctx context.Context, tx pgx.Tx, now time.Time) (picked, all 
 		), left_groups AS (
 		  DELETE FROM rbac_members m USING ended e WHERE m.tenant = e.tenant AND m.principal = e.principal RETURNING 1
 		), `+expiredThroughSQL("ended")+`
-		SELECT (SELECT count(*) FROM ended) + (SELECT count(*) FROM left_groups) FROM recorded`, tenants, principals))
+		SELECT (SELECT pg_catalog.count(*) FROM ended) + (SELECT pg_catalog.count(*) FROM left_groups) FROM recorded`, tenants, principals))
 	return picked, all, err
 }
 
@@ -5023,7 +5026,7 @@ func endMemberships(ctx context.Context, tx pgx.Tx, now time.Time) (picked, all 
 // waits for the other, the latest stays, and history records each time.
 func expiredThroughSQL(removed string) string {
 	return `recorded(n) AS (
-		  SELECT count(rbac_expired_through(e.until)) FROM (SELECT max(expires_at) AS until FROM ` + removed + `) e WHERE e.until IS NOT NULL
+		  SELECT pg_catalog.count(rbac_expired_through(e.until)) FROM (SELECT pg_catalog.max(expires_at) AS until FROM ` + removed + `) e WHERE e.until IS NOT NULL
 		)`
 }
 

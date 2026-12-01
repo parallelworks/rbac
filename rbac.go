@@ -276,7 +276,7 @@ func keysSQL(tenant, identity, now string) string {
 // it in the group changes none of them, so it lapses nothing: by the end of each place alone, a
 // condition built before DeleteExpired removed such a place kept no row, though the subject's keys,
 // and the grants and denies they reach, were as they had been.
-const lapseSQL = `(SELECT min(e) FROM ends)`
+const lapseSQL = `(SELECT pg_catalog.min(e) FROM ends)`
 
 // decidedSQL is SQL defining, in a WITH, decided(at, expired, ahead): the time a statement reading
 // an actor or a subject decides at, given now, SQL for the call's time, and the latest time
@@ -298,7 +298,7 @@ func (a *Authorizer) decidedSQL(now string) string {
 		return `decided(at, expired, ahead) AS (SELECT ` + now + `::timestamptz, NULL::timestamptz, false)`
 	}
 	return `decided(at, expired, ahead) AS (SELECT greatest(` + now + `::timestamptz, e.until), e.until, e.ahead
-		FROM (SELECT max(until) AS until, ` + expiredAhead + ` AS ahead FROM rbac_expired) e)`
+		FROM (SELECT pg_catalog.max(until) AS until, ` + expiredAhead + ` AS ahead FROM rbac_expired) e)`
 }
 
 // expiredAhead is SQL, of rbac_expired, for whether the latest time recorded there, max(until), is
@@ -319,7 +319,7 @@ func (a *Authorizer) decidedSQL(now string) string {
 // statement began: a statement of a simple query takes its snapshot after it is planned, once it
 // has waited for the locks it reads by, as do those after the first of several in one, so it could
 // see a time a run recorded after it began, and refuse though no clock is behind.
-const expiredAhead = `coalesce(max(until) > clock_timestamp(), false)`
+const expiredAhead = `coalesce(pg_catalog.max(until) > pg_catalog.clock_timestamp(), false)`
 
 // decidedAt is SQL for the time decidedSQL defines.
 const decidedAt = "(SELECT at FROM decided)"
@@ -349,7 +349,7 @@ func (a *Authorizer) expiredBy(ctx context.Context, q DB) error {
 	}
 	var expired *time.Time
 	var ahead bool
-	if err := a.queryRowIndexed(ctx, q, `SELECT max(until), `+expiredAhead+` FROM rbac_expired`).Scan(&expired, &ahead); err != nil || expired == nil {
+	if err := a.queryRowIndexed(ctx, q, `SELECT pg_catalog.max(until), `+expiredAhead+` FROM rbac_expired`).Scan(&expired, &ahead); err != nil || expired == nil {
 		return err
 	}
 	return a.clock.passed(*expired, ahead, false)
@@ -1960,8 +1960,8 @@ func settingBatch(live bool, settings []setting, stmts ...statement) *pgx.Batch 
 	set, put, names := make([]string, len(settings)), make([]string, len(settings)), make([]any, 0, len(settings))
 	values := make([]any, 0, 2*len(settings))
 	for i, s := range settings {
-		set[i] = fmt.Sprintf("set_config('rbac.' || $%d, current_setting($%[1]d), true), set_config($%[1]d, $%d, true)", 2*i+1, 2*i+2)
-		put[i] = fmt.Sprintf("set_config($%d, current_setting('rbac.' || $%[1]d), true)", i+1)
+		set[i] = fmt.Sprintf("pg_catalog.set_config('rbac.' || $%d, pg_catalog.current_setting($%[1]d), true), pg_catalog.set_config($%[1]d, $%d, true)", 2*i+1, 2*i+2)
+		put[i] = fmt.Sprintf("pg_catalog.set_config($%d, pg_catalog.current_setting('rbac.' || $%[1]d), true)", i+1)
 		values, names = append(values, s.name, s.value), append(names, s.name)
 	}
 	if live {
@@ -2029,8 +2029,8 @@ func planning(ctx context.Context, q DB, settings []setting) (restore func() err
 	set, put, args := make([]string, len(settings)), make([]string, len(settings)), make([]any, 0, 2*len(settings))
 	was, scan := make([]string, len(settings)), make([]any, 0, 2*len(settings))
 	for i, s := range settings {
-		set[i] = fmt.Sprintf("current_setting($%d), set_config($%[1]d, $%d, true)", 2*i+1, 2*i+2)
-		put[i] = fmt.Sprintf("set_config($%d, $%d, true)", 2*i+1, 2*i+2)
+		set[i] = fmt.Sprintf("pg_catalog.current_setting($%d), pg_catalog.set_config($%[1]d, $%d, true)", 2*i+1, 2*i+2)
+		put[i] = fmt.Sprintf("pg_catalog.set_config($%d, $%d, true)", 2*i+1, 2*i+2)
 		args = append(args, s.name, s.value)
 		scan = append(scan, &was[i], nil)
 	}

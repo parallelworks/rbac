@@ -503,12 +503,12 @@ func (a *Authorizer) readAsOf(ctx context.Context, tx pgx.Tx, tenant string, at 
 	// pages of history a search read turned on which reads its connection had run before.
 	set := asOfSet{standIns: views}
 	var current string
-	if err := tx.QueryRow(ctx, `SELECT set_config('rbac.as_of_tenant', $1, true),
-		set_config('rbac.as_of', pg_catalog.to_char($2::pg_catalog.timestamptz `+inUTC+`, '`+asOfTime+`'), true),
-		set_config('rbac.as_of_cluster', (pg_catalog.pg_control_system()).system_identifier::pg_catalog.text, true),
-		set_config('plan_cache_mode', 'force_custom_plan', true), set_config('jit', 'off', true),
-		set_config('gin_fuzzy_search_limit', '0', true), set_config('transaction_read_only', 'on', true),
-		set_config('search_path', pg_catalog.quote_ident($3) || ', pg_temp, ' || pg_catalog.current_setting('search_path'), true),
+	if err := tx.QueryRow(ctx, `SELECT pg_catalog.set_config('rbac.as_of_tenant', $1, true),
+		pg_catalog.set_config('rbac.as_of', pg_catalog.to_char($2::pg_catalog.timestamptz `+inUTC+`, '`+asOfTime+`'), true),
+		pg_catalog.set_config('rbac.as_of_cluster', (pg_catalog.pg_control_system()).system_identifier::pg_catalog.text, true),
+		pg_catalog.set_config('plan_cache_mode', 'force_custom_plan', true), pg_catalog.set_config('jit', 'off', true),
+		pg_catalog.set_config('gin_fuzzy_search_limit', '0', true), pg_catalog.set_config('transaction_read_only', 'on', true),
+		pg_catalog.set_config('search_path', pg_catalog.quote_ident($3) || ', pg_temp, ' || pg_catalog.current_setting('search_path'), true),
 		pg_catalog.current_schema()`,
 		tenant, at, views.views).Scan(&set.tenant, &set.at, &set.cluster, nil, nil, nil, nil, &set.path, &current); err != nil {
 		return standIns{}, err
@@ -572,7 +572,7 @@ func (b byTime) counts(v string) string {
 // hasn't committed (byAnother).
 func (b byTime) committedBy(v string) string {
 	return b.byAnother(v) + `
-		AND coalesce((SELECT max(c.effective_at) FROM ` + b.history + ` c WHERE c.entity = 'commit' AND c.txid = ` + v + `.txid
+		AND coalesce((SELECT pg_catalog.max(c.effective_at) FROM ` + b.history + ` c WHERE c.entity = 'commit' AND c.txid = ` + v + `.txid
 		    AND c.cluster IS NOT DISTINCT FROM ` + v + `.cluster),
 		  ` + v + `.effective_at) <= ` + b.at
 }
@@ -637,7 +637,7 @@ func sameTransaction(v, w string) string {
 // it committed, where it records commits.
 func (b byTime) byCommit(h, dated, committed string) string {
 	return `(SELECT CASE WHEN c.at IS NULL THEN ` + dated + ` ELSE ` + committed + ` END
-		FROM (SELECT max(c.effective_at) AS at FROM ` + b.history + ` c WHERE c.entity = 'commit' AND c.txid = ` + h + `.txid
+		FROM (SELECT pg_catalog.max(c.effective_at) AS at FROM ` + b.history + ` c WHERE c.entity = 'commit' AND c.txid = ` + h + `.txid
 		  AND c.cluster IS NOT DISTINCT FROM ` + h + `.cluster) c)`
 }
 
