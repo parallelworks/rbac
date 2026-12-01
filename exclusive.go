@@ -393,7 +393,7 @@ func (a *Authorizer) conflicts(ctx context.Context, q DB, tenant string, gives m
 	if readCustom {
 		given, custom = givenWithCustom, "TRUE"
 	}
-	return conflictsIn(ctx, q, a.unjitted(), given, args, holders, custom, limited)
+	return a.conflictsIn(ctx, q, a.unjitted(), given, args, holders, custom, limited)
 }
 
 // valuesGiven is SQL for the roles giving exclusive values as conflictsIn reads them: with, the
@@ -442,7 +442,7 @@ const customGiving = "ARRAY(SELECT DISTINCT role FROM custom_given)"
 // conflictsIn is conflicts' statement, run with args: of the roles giving values, as given reads
 // them, the holders read across the tenant where holders is TRUE, or a role at a time where custom
 // is, and limited its LIMIT clause, planned with settings.
-func conflictsIn(ctx context.Context, q DB, settings []setting, given valuesGiven, args []any, holders, custom, limited string) ([]Conflict, error) {
+func (a *Authorizer) conflictsIn(ctx context.Context, q DB, settings []setting, given valuesGiven, args []any, holders, custom, limited string) ([]Conflict, error) {
 	var found []Conflict
 	var c Conflict
 	var who string
@@ -467,7 +467,7 @@ func conflictsIn(ctx context.Context, q DB, settings []setting, given valuesGive
 	// can't tell which of targets' branches the seeds reach, so it costs a change's check as if it
 	// read every identity in the tenant, past JIT's thresholds where they are in groups: compiling
 	// then takes a second for a plan that runs in milliseconds.
-	if err := planned(ctx, q, settings, scan, `
+	if err := a.planned(ctx, q, settings, scan, `
 		WITH RECURSIVE `+given.with+`seeds(k) AS (
 		  SELECT unnest($2::text[]) COLLATE "C"
 		  UNION SELECT principal FROM rbac_grants WHERE `+holders+` AND tenant = $1 AND `+given.held+`

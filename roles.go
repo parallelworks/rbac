@@ -638,7 +638,7 @@ func (a *Authorizer) SetRole(ctx context.Context, actor Subject, tenant string, 
 		}
 		// In a batch, as recording's, so a wrapper's client_encoding doesn't convert the name.
 		var written bool
-		err = planned(ctx, tx, nil, into(&written), `
+		err = a.planned(ctx, tx, nil, into(&written), `
 			INSERT INTO rbac_roles (tenant, id, name, description, permissions, resource_types, privileged, public, grantable_roles, updated_by)
 			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
 			ON CONFLICT (tenant, id) DO UPDATE SET name = EXCLUDED.name, description = EXCLUDED.description,
@@ -756,7 +756,7 @@ func (a *Authorizer) DeleteRole(ctx context.Context, actor Subject, tenant strin
 		held := func(table string) string {
 			return "SELECT " + keyCols(bindingOrder, "id") + " FROM " + table + " WHERE tenant = $1 AND " + ofRole
 		}
-		if err := byIndexes(ctx, tx,
+		if err := a.byIndexes(ctx, tx,
 			stmt(nil, lockedInOrder("rbac_eligibilities", "id", bindingOrder, held("rbac_eligibilities")), tenant, id),
 			stmt(nil, lockedInOrder("rbac_grants", "id", bindingOrder, held("rbac_grants")), tenant, id),
 		); err != nil {
@@ -811,7 +811,7 @@ func (a *Authorizer) DeleteRole(ctx context.Context, actor Subject, tenant strin
 		var revoked []Grant
 		var ended []Eligibility
 		var deleted []Role
-		if err := byIndexes(ctx, tx,
+		if err := a.byIndexes(ctx, tx,
 			removing(a, "rbac_grants", grantColumns, collectGrants, &revoked, anyOf("id", "SELECT id FROM rbac_grants WHERE tenant = $1 AND "+ofRole), tenant, id),
 			removing(a, "rbac_eligibilities", eligibilityColumns, collectEligibilities, &ended,
 				anyOf("id", "SELECT id FROM rbac_eligibilities WHERE tenant = $1 AND "+ofRole), tenant, id),

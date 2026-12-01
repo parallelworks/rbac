@@ -263,7 +263,7 @@ func (a *Authorizer) SetMemberships(ctx context.Context, actor Principal, tenant
 		// once its statement reads the subquery, which one finding no places to read never does.
 		// Each membership locked by its key, in order, as lockedInOrder locks rows.
 		was := a.clock.earlier()
-		if err := byIndexes(ctx, tx,
+		if err := a.byIndexes(ctx, tx,
 			stmt(nil, `SELECT FROM (SELECT DISTINCT k COLLATE "C" AS k FROM unnest($2::text[]) AS k ORDER BY 1) k
 				CROSS JOIN LATERAL (SELECT FROM rbac_memberships WHERE tenant = $1 AND principal = k.k FOR UPDATE) m`, tenant, keys),
 			stmt(nil, `SELECT FROM rbac_members WHERE `+leaving, tenant, keys, was),
@@ -672,7 +672,7 @@ func (a *Authorizer) DeleteGroup(ctx context.Context, actor Subject, tenant, id 
 	// takes every lock at once, in order: under nestingKey none is nested above it meanwhile, so one
 	// read there and not here was nested in between, and the deletion is tried again.
 	scopes := []string{groupKey(id), nestingKey}
-	above, err := upOf(ctx, a.db, tenant, id, a.cfg.Now())
+	above, err := a.upOf(ctx, a.db, tenant, id, a.cfg.Now())
 	if err != nil {
 		return err
 	}
@@ -681,7 +681,7 @@ func (a *Authorizer) DeleteGroup(ctx context.Context, actor Subject, tenant, id 
 	// for, so one made meanwhile needs no new check.
 	existed, group := true, Resource{Tenant: tenant, Type: GroupScope, ID: id}
 	if len(a.labels) > 0 {
-		if existed, err = groupExists(ctx, a.db, tenant, id); err != nil {
+		if existed, err = a.groupExists(ctx, a.db, tenant, id); err != nil {
 			return err
 		}
 		if existed {
@@ -709,7 +709,7 @@ func (a *Authorizer) DeleteGroup(ctx context.Context, actor Subject, tenant, id 
 	revoking := &reachCheck{on: group, leaves: true, frozen: freeze != "", bound: bound[GroupScope]}
 	stops := revoking.frozen || revoking.bound
 	if stops && len(a.labels) == 0 {
-		if existed, err = groupExists(ctx, a.db, tenant, id); err != nil {
+		if existed, err = a.groupExists(ctx, a.db, tenant, id); err != nil {
 			return err
 		}
 		if existed {
@@ -743,7 +743,7 @@ func (a *Authorizer) DeleteGroup(ctx context.Context, actor Subject, tenant, id 
 		if err != nil {
 			return ChangeEvent{}, err
 		}
-		exists, err := groupExists(ctx, tx, tenant, id)
+		exists, err := a.groupExists(ctx, tx, tenant, id)
 		if err != nil {
 			return ChangeEvent{}, err
 		}
@@ -773,7 +773,7 @@ func (a *Authorizer) DeleteGroup(ctx context.Context, actor Subject, tenant, id 
 		if err := a.notOwnedGroups(ctx, tx, tenant, []string{id}); err != nil {
 			return ChangeEvent{}, err
 		}
-		reached, err := upOf(ctx, tx, tenant, id, a.cfg.Now())
+		reached, err := a.upOf(ctx, tx, tenant, id, a.cfg.Now())
 		if err != nil {
 			return ChangeEvent{}, err
 		}
@@ -813,9 +813,9 @@ func (a *Authorizer) DeleteGroup(ctx context.Context, actor Subject, tenant, id 
 // upOf reads, on q, the keys of a group and the groups it is in, through those they are in, at now,
 // sorted. Each group's are looked up by its key (groupsAbove), so a generic plan can't join them to
 // every member of the tenant.
-func upOf(ctx context.Context, q DB, tenant, id string, now time.Time) ([]string, error) {
+func (a *Authorizer) upOf(ctx context.Context, q DB, tenant, id string, now time.Time) ([]string, error) {
 	var up []string
-	err := byIndexes(ctx, q, stmt(collecting(&up, collectStrings), `
+	err := a.byIndexes(ctx, q, stmt(collecting(&up, collectStrings), `
 		WITH RECURSIVE up(id) AS (
 		  SELECT $2::text COLLATE "C"
 		  UNION
@@ -831,9 +831,9 @@ func upOf(ctx context.Context, q DB, tenant, id string, now time.Time) ([]string
 // hundreds, and EXISTS, planned for the first, read every tenant's groups to find it sooner than
 // the key's index would, as the planner costs it. Unseen, the id counts as one of the ids' distinct
 // values, and a tenant has each at most once.
-func groupExists(ctx context.Context, q DB, tenant, id string) (bool, error) {
+func (a *Authorizer) groupExists(ctx context.Context, q DB, tenant, id string) (bool, error) {
 	var exists bool
-	err := byIndexes(ctx, q, stmt(into(&exists), `SELECT EXISTS (SELECT FROM rbac_groups WHERE tenant = $1 AND id = (SELECT $2::text))`, tenant, id))
+	err := a.byIndexes(ctx, q, stmt(into(&exists), `SELECT EXISTS (SELECT FROM rbac_groups WHERE tenant = $1 AND id = (SELECT $2::text))`, tenant, id))
 	return exists, err
 }
 
@@ -862,7 +862,7 @@ func (a *Authorizer) deletable(ctx context.Context, tx pgx.Tx, tenant, id string
 	if len(a.owned) > 0 {
 		sources = "TRUE"
 	}
-	if err := byIndexes(ctx, tx, stmt(into(&held, &scoped, &denied, &approves, &owned), `
+	if err := a.byIndexes(ctx, tx, stmt(into(&held, &scoped, &denied, &approves, &owned), `
 		WITH named AS MATERIALIZED (SELECT FROM rbac_denies WHERE `+naming("principals", "$7")+` OR `+naming("exempt", "$7")+`),
 		  approving AS MATERIALIZED (SELECT FROM rbac_eligibilities WHERE `+naming("approvers", "$7")+`
 		    AND (expires_at IS NULL OR expires_at > $3))
@@ -909,7 +909,7 @@ func (a *Authorizer) deletable(ctx context.Context, tx pgx.Tx, tenant, id string
 // Each identity's are found by its key, as restingOn finds those removeGroups would end.
 func (a *Authorizer) unrested(ctx context.Context, tx pgx.Tx, tenant, id string, above []string) error {
 	var resting bool
-	if err := byIndexes(ctx, tx, stmt(into(&resting), `
+	if err := a.byIndexes(ctx, tx, stmt(into(&resting), `
 		SELECT EXISTS (WITH RECURSIVE `+insideSQL("ARRAY[$2::text]", "$3", "NULL", false)+`
 		  `+byKey("ARRAY(SELECT DISTINCT principal FROM inside)", "rbac_grants", "principal", "1",
 		"tenant = $1 AND source = 'activation' AND expires_at > $3 AND activated_through = ANY($4::text[])")+`)`,
@@ -983,7 +983,7 @@ func (a *Authorizer) holdGroups(ctx context.Context, tx pgx.Tx, tenant string, i
 	// principal's, which this change holds. The places are held before the activations resting on
 	// them are read, in the same round trip.
 	var r resting
-	if err := byIndexes(ctx, tx,
+	if err := a.byIndexes(ctx, tx,
 		stmt(nil, lockedInOrder("rbac_eligibilities", "id", bindingOrder, append(keyedBy("rbac_eligibilities", "id", bindingOrder, []string{"principal", "scope"}),
 			"SELECT "+keyCols(bindingOrder, "id")+" FROM rbac_eligibilities WHERE "+naming("approvers", "$2"))...), tenant, principals, scopes),
 		stmt(nil, lockedDenies(byKey("$2", "rbac_denies", "scope", denyKey, "tenant = $1"),
@@ -996,7 +996,7 @@ func (a *Authorizer) holdGroups(ctx context.Context, tx pgx.Tx, tenant string, i
 		return resting{}, err
 	}
 	// With the activations it may cut short, in one order.
-	return r, byIndexes(ctx, tx, stmt(nil, lockedInOrder("rbac_grants", "id", bindingOrder,
+	return r, a.byIndexes(ctx, tx, stmt(nil, lockedInOrder("rbac_grants", "id", bindingOrder,
 		append(keyedBy("rbac_grants", "id", bindingOrder, []string{"principal", "scope"}), byIDs("$4::text[]::uuid[]", "rbac_grants", keyCols(bindingOrder, "id")))...),
 		tenant, principals, scopes, r.ids))
 }
@@ -1021,7 +1021,7 @@ func (a *Authorizer) removeGroups(ctx context.Context, tx pgx.Tx, tenant string,
 	principals, scopes := groupKeysOf(ids)
 	var ended, unapproved []Eligibility
 	var named []Deny
-	if err := byIndexes(ctx, tx, slices.Concat(
+	if err := a.byIndexes(ctx, tx, slices.Concat(
 		[]statement{removing(a, "rbac_eligibilities", eligibilityColumns, collectEligibilities, &ended,
 			lockedByKeys("rbac_eligibilities", "id", bindingOrder, "principal", "scope"), tenant, principals, scopes)},
 		a.unapproving(tenant, principals, nil, &unapproved, &e.Eligible),
@@ -1476,7 +1476,7 @@ func (a *Authorizer) join(ctx context.Context, tx pgx.Tx, tenant string, actor P
 	// A place that has ended and is still stored gave nothing, so making it again records the new
 	// actor and time, as SetMemberships does a membership's.
 	var joined []Member
-	if err := byIndexes(ctx, tx, stmt(collecting(&joined, collectMembers), `
+	if err := a.byIndexes(ctx, tx, stmt(collecting(&joined, collectMembers), `
 		INSERT INTO rbac_members AS m (tenant, group_id, principal_kind, principal_id, source, expires_at, note, created_by, updated_by)
 		SELECT $1, g, k, i, s, e, n, $8, $8 FROM unnest($2::text[], $3::text[], $4::text[], $5::text[], $6::timestamptz[], $7::text[])
 		  AS t(g, k, i, s, e, n)
@@ -1516,7 +1516,7 @@ func (a *Authorizer) groupsBounded(ctx context.Context, tx pgx.Tx, tenant string
 	// its own, as counting them in order of their groups, a plan by statistics from a near-empty
 	// table read the primary key's entries of the whole tenant, which hold them in that order.
 	var over []error
-	if err := byIndexes(ctx, tx, stmt(func(rows pgx.Rows) error {
+	if err := a.byIndexes(ctx, tx, stmt(func(rows pgx.Rows) error {
 		var err error
 		over, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (error, error) {
 			var principal, source string
@@ -1560,7 +1560,7 @@ func (a *Authorizer) placesBounded(ctx context.Context, tx pgx.Tx, tenant string
 	}
 	// Each counted on its own, as byKey reads its rows.
 	var over []error
-	if err := byIndexes(ctx, tx, stmt(func(rows pgx.Rows) error {
+	if err := a.byIndexes(ctx, tx, stmt(func(rows pgx.Rows) error {
 		var err error
 		over, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (error, error) {
 			var group, principal string
@@ -1886,7 +1886,7 @@ func (a *Authorizer) reachOf(ctx context.Context, q DB, tenant string, add, remo
 	now := a.cfg.Now()
 	var root, id string
 	reached := map[string]bool{}
-	if err := byIndexes(ctx, q, stmt(func(rows pgx.Rows) error {
+	if err := a.byIndexes(ctx, q, stmt(func(rows pgx.Rows) error {
 		_, err := pgx.ForEachRow(rows, []any{&root, &id}, func() error {
 			k := groupPrincipal(id).key()
 			if r.up[root] == nil {
@@ -1964,7 +1964,7 @@ func (a *Authorizer) reachOf(ctx context.Context, q DB, tenant string, add, remo
 	}
 	if r.losing {
 		var err error
-		if r.activations, err = activationsLeaving(ctx, q, tenant, r.leaving(add, remove), keys, now); err != nil {
+		if r.activations, err = a.activationsLeaving(ctx, q, tenant, r.leaving(add, remove), keys, now); err != nil {
 			return reach{}, err
 		}
 	}
@@ -2005,7 +2005,7 @@ func (a *Authorizer) reachOf(ctx context.Context, q DB, tenant string, add, remo
 // and of the identities in the groups among them, made through one of keys, the groups the change
 // reaches as stored, which their leaving may cut short or end (unrest). Each holder's are found by
 // its key, as restingOn finds them, so a generic plan reads no other activation of the tenant.
-func activationsLeaving(ctx context.Context, q DB, tenant string, leaving []Member, keys []string, now time.Time) ([]activated, error) {
+func (a *Authorizer) activationsLeaving(ctx context.Context, q DB, tenant string, leaving []Member, keys []string, now time.Time) ([]activated, error) {
 	var identities, groups []string
 	for _, m := range leaving {
 		if m.Principal.Kind == Group {
@@ -2022,7 +2022,7 @@ func activationsLeaving(ctx context.Context, q DB, tenant string, leaving []Memb
 	identities = slices.Compact(slices.Sorted(slices.Values(identities)))
 	groups = slices.Compact(slices.Sorted(slices.Values(groups)))
 	var found []activated
-	err := byIndexes(ctx, q, stmt(func(rows pgx.Rows) error {
+	err := a.byIndexes(ctx, q, stmt(func(rows pgx.Rows) error {
 		var err error
 		found, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (activated, error) {
 			var x activated
@@ -2120,7 +2120,7 @@ func (a *Authorizer) placesLeft(ctx context.Context, q DB, tenant string, add, r
 	places := map[pair]map[string]time.Time{}
 	var group, principal, source string
 	var expires *time.Time
-	if err := byIndexes(ctx, q, stmt(func(rows pgx.Rows) error {
+	if err := a.byIndexes(ctx, q, stmt(func(rows pgx.Rows) error {
 		_, err := pgx.ForEachRow(rows, []any{&group, &principal, &source, &expires}, func() error {
 			p := pair{group, principal}
 			if places[p] == nil {
@@ -3045,7 +3045,7 @@ func (a *Authorizer) storedWhole(s Scope) error {
 // tenant's every membership into a hash to look each identity up in.
 func (a *Authorizer) membersCanJoin(ctx context.Context, tx pgx.Tx, tenant string, groups, identities []string) error {
 	var missing []string
-	if err := byIndexes(ctx, tx, stmt(collecting(&missing, collectStrings), `
+	if err := a.byIndexes(ctx, tx, stmt(collecting(&missing, collectStrings), `
 		SELECT 'group ' || g FROM unnest($2::text[]) AS g WHERE NOT EXISTS (SELECT FROM rbac_groups WHERE tenant = $1 AND id = g OFFSET 0)
 		UNION ALL
 		SELECT 'identity ' || p FROM unnest($3::text[]) AS p WHERE NOT EXISTS (
@@ -3080,7 +3080,7 @@ func (a *Authorizer) holdJoining(ctx context.Context, tx pgx.Tx, tenant string, 
 	if len(identities) == 0 {
 		return nil
 	}
-	return byIndexes(ctx, tx, stmt(nil, `SELECT FROM unnest($2::text[]) AS p WHERE EXISTS (
+	return a.byIndexes(ctx, tx, stmt(nil, `SELECT FROM unnest($2::text[]) AS p WHERE EXISTS (
 		  SELECT FROM rbac_memberships WHERE tenant = $1 AND principal = p AND (expires_at IS NULL OR expires_at > $3) FOR KEY SHARE)`,
 		tenant, slices.Sorted(maps.Keys(identities)), a.clock.earlier()))
 }
@@ -3103,7 +3103,7 @@ func (a *Authorizer) nestable(ctx context.Context, tx pgx.Tx, tenant string, nes
 	for i, m := range nested {
 		stmts[i] = stmt(into(&read[i].below, &read[i].above, &read[i].cycle), nestingDepths, tenant, m.Group, m.Principal.ID, now, MaxGroupDepth)
 	}
-	if err := byIndexes(ctx, tx, stmts...); err != nil {
+	if err := a.byIndexes(ctx, tx, stmts...); err != nil {
 		return err
 	}
 	for i, m := range nested {

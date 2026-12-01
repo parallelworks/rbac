@@ -428,6 +428,188 @@ func TestAHooksCallOnAsOfsTransactionRefusesIt(t *testing.T) {
 	}
 }
 
+// tracedTx is a host's wrapper around its transaction that is a pgx.Tx itself, as one tracing its
+// statements can be.
+type tracedTx struct{ pgx.Tx }
+
+// Within AsOf's read, a hook calling back into the package on the transaction it is given through
+// an Authorizer it made with New, of the transaction, of a host's DB wrapping it that sends no
+// batches, or of a savepoint it began there, read the past as the present: the read's transaction
+// was exempt by its type, which each carried, and allowed and listed a grant deleted since, by the
+// present clock, and gave a label value revoked since, which allowed a labeled check. The
+// exemption is the Authorizer the read is given, alone: every other refuses as ErrRollback, however
+// it was made, on the pool and under WithTx, its checks, lists, holdings and changes.
+func TestAHooksAuthorizerOfAsOfsTransactionRefusesItHoweverItIsMade(t *testing.T) {
+	var (
+		probing bool
+		hooked  map[string]error
+		cfg     rbac.Config
+		authz   *rbac.Authorizer
+		pool    rbac.DB
+	)
+	u, m, w := rbac.Subject{Principal: identity("u")}, rbac.Subject{Principal: identity("m")}, rbac.Subject{Principal: identity("w")}
+	secret := cluster
+	secret.Labels = rbac.Label{"level": {"high"}}
+	h := labeled(t, func(c *rbac.Config) {
+		c.Constraints = append(c.Constraints, rbac.Constraint{Name: "probe", Deny: func(ctx context.Context, q rbac.DB, in rbac.ConstraintInput) (bool, error) {
+			if !probing {
+				return false, nil
+			}
+			probing = false
+			tx, ok := q.(pgx.Tx)
+			if !ok {
+				t.Errorf("the hook was given %T, not the read's transaction", q)
+				return false, nil
+			}
+			sp, err := q.Begin(ctx)
+			if err != nil {
+				t.Errorf("a savepoint of the read's transaction: %v", err)
+				return false, nil
+			}
+			defer func() { _ = sp.Rollback(ctx) }()
+			made := func(db rbac.DB) *rbac.Authorizer {
+				a, err := rbac.New(db, cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return a
+			}
+			for name, a := range map[string]*rbac.Authorizer{
+				"New":                            made(q),
+				"New of a DB wrapping it":        made(hostTx{tx}),
+				"New of a savepoint of it":       made(sp),
+				"New of a pgx.Tx wrapping it":    made(tracedTx{tx}),
+				"WithTx":                         authz.WithTx(tx),
+				"WithTx of a pgx.Tx wrapping it": authz.WithTx(tracedTx{tx}),
+				"New's on the pool, WithTx":      made(pool).WithTx(tx),
+			} {
+				hooked[name+" Authorize"] = a.Authorize(ctx, u, login, cluster)
+				hooked[name+" Grants"] = second(a.Grants(ctx, "t1", rbac.GrantFilter{Principals: []rbac.Principal{u.Principal}}))
+				hooked[name+" Apply"] = a.Apply(ctx, m, cluster, rbac.Change{Grant: []rbac.Binding{{Role: "cluster.login", Principal: identity("v")}}})
+				held, err := a.Holding(ctx, "t1", w)
+				if len(held.Values()) > 0 {
+					err = fmt.Errorf("held %v beside %q", held.Values(), fmt.Sprint(err))
+				}
+				hooked[name+" Holding"] = err
+				hooked[name+" Authorize of a labeled resource"] = a.Authorize(ctx, w, view, secret)
+			}
+			return false, nil
+		}})
+	})
+	cfg, authz, pool = h.cfg, h.authz, h.pool
+	cfg.Constraints = nil
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	h.as(t, "u")
+	h.as(t, "m")
+	h.as(t, "v")
+	h.as(t, "w")
+	// w's power on the cluster stays; its label value, which a labeled check needs, is revoked.
+	h.seed(t, grant(cluster.Scope(), "cluster.login", rbac.User, "u"), grant(cluster.Scope(), "cluster.admin", rbac.User, "m"),
+		grant(cluster.Scope(), "cluster.login", rbac.User, "w"))
+	h.hold(t, "w", "level:high")
+	at := dbNow(t, h)
+	if _, err := h.pool.Exec(ctx, `DELETE FROM rbac_grants WHERE principal_id = 'u' OR principal_id = 'w' AND role = 'level.high'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.authz.Authorize(ctx, w, view, secret); !errors.Is(err, rbac.ErrDenied) {
+		t.Fatalf("w, now: %v", err)
+	}
+	for _, under := range []string{"the pool", "the host's transaction"} {
+		a := h.authz
+		if under == "the host's transaction" {
+			tx, err := h.pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+			a = h.authz.WithTx(tx)
+		}
+		hooked = map[string]error{}
+		if err := a.AsOf(ctx, "t1", at, func(b *rbac.Authorizer) error {
+			if err := b.Authorize(ctx, u, login, cluster); err != nil {
+				t.Errorf("on %s, as of the time, on the Authorizer read is given: %v", under, err)
+			}
+			if grants, err := b.Grants(ctx, "t1", rbac.GrantFilter{Principals: []rbac.Principal{u.Principal}}); err != nil || len(grants) != 1 {
+				t.Errorf("on %s, as of the time, the grants the read is given = %+v, %v", under, grants, err)
+			}
+			if held, err := b.Holding(ctx, "t1", w); err != nil || !slices.Contains(held.Values(), "level:high") {
+				t.Errorf("on %s, as of the time, w's holding = %v, %v", under, held.Values(), err)
+			}
+			if err := b.Authorize(ctx, w, view, secret); err != nil {
+				t.Errorf("on %s, as of the time, w on the labeled cluster: %v", under, err)
+			}
+			probing = true
+			return b.Authorize(ctx, m, view, cluster)
+		}); err != nil {
+			t.Errorf("on %s: %v", under, err)
+		}
+		if len(hooked) != 35 {
+			t.Errorf("on %s, the hook made %d calls", under, len(hooked))
+		}
+		for _, name := range slices.Sorted(maps.Keys(hooked)) {
+			if !errors.Is(hooked[name], rbac.ErrRollback) {
+				t.Errorf("on %s, a hook's %s on the read's transaction: %v", under, name, hooked[name])
+			}
+		}
+	}
+	if allowed(t, h, rbac.Subject{Principal: identity("v")}, login, cluster) {
+		t.Error("a hook's change within the read was made")
+	}
+}
+
+// A change on the Authorizer AsOf's read is given reads what it decides by before AsOf refuses it,
+// at its transaction. A read there that ran as the present, as DeleteGroup's of the group and those
+// above it and ChangeMembers' of the activations of a member leaving, refused the read's own call
+// as ErrRollback, telling the host its transaction must be rolled back, on a pool too. It is
+// refused as a read as of a time changes nothing (ErrInvalid).
+func TestAChangeWithinAsOfsReadIsRefusedAsAReadNotAsASavepointStanding(t *testing.T) {
+	manager := rbac.RoleDefinition{ID: "tenant.groups", Permissions: []rbac.Permission{rbac.ManageGroups}, ResourceTypes: []string{rbac.TenantScope}}
+	h := labeled(t, func(c *rbac.Config) { c.Catalog = append(c.Catalog, manager, groupMembers) })
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	owner, u := h.as(t, "owner"), h.as(t, "u")
+	h.seed(t, grant(rbac.TenantRoot("t1"), "tenant.groups", rbac.User, "owner"))
+	if err := h.authz.SetGroup(ctx, owner, "t1", rbac.GroupDefinition{ID: "g1", Name: "g1"}); err != nil {
+		t.Fatal(err)
+	}
+	h.seed(t, grant(rbac.Scope{Type: rbac.GroupScope, ID: "g1"}, "group.members", rbac.User, "owner"))
+	if err := h.authz.ChangeMembers(ctx, owner, "t1", []rbac.Member{{Group: "g1", Principal: u.Principal}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	at := dbNow(t, h)
+	for name, change := range map[string]func(*rbac.Authorizer) error{
+		"DeleteGroup": func(a *rbac.Authorizer) error { return a.DeleteGroup(ctx, owner, "t1", "g1") },
+		"ChangeMembers removing a member": func(a *rbac.Authorizer) error {
+			return a.ChangeMembers(ctx, owner, "t1", nil, []rbac.Member{{Group: "g1", Principal: u.Principal}})
+		},
+	} {
+		for _, onTx := range []bool{false, true} {
+			func() {
+				tx, err := h.pool.Begin(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+				a := h.authz
+				if onTx {
+					a = a.WithTx(tx)
+				}
+				var got error
+				if err := a.AsOf(ctx, "t1", at, func(b *rbac.Authorizer) error {
+					got = change(b)
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if !errors.Is(got, rbac.ErrInvalid) || errors.Is(got, rbac.ErrRollback) {
+					t.Errorf("%s within AsOf's read (on the host's transaction: %v): %v", name, onTx, got)
+				}
+			}()
+		}
+	}
+}
+
 // A Filter condition of no time, run on the host's transaction where AsOf's settings stand, within
 // its read or where its savepoint was left standing, read history's views as the tables, and kept
 // what a grant deleted since gave, as no call there may. It keeps no row there; one of the time,
