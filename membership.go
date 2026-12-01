@@ -672,7 +672,7 @@ func (a *Authorizer) DeleteGroup(ctx context.Context, actor Subject, tenant, id 
 	// takes every lock at once, in order: under nestingKey none is nested above it meanwhile, so one
 	// read there and not here was nested in between, and the deletion is tried again.
 	scopes := []string{groupKey(id), nestingKey}
-	above, err := upOf(ctx, a.db, tenant, id, a.cfg.Now())
+	above, err := a.upOf(ctx, a.db, tenant, id, a.cfg.Now())
 	if err != nil {
 		return err
 	}
@@ -681,7 +681,7 @@ func (a *Authorizer) DeleteGroup(ctx context.Context, actor Subject, tenant, id 
 	// for, so one made meanwhile needs no new check.
 	existed, group := true, Resource{Tenant: tenant, Type: GroupScope, ID: id}
 	if len(a.labels) > 0 {
-		if existed, err = groupExists(ctx, a.db, tenant, id); err != nil {
+		if existed, err = a.groupExists(ctx, a.db, tenant, id); err != nil {
 			return err
 		}
 		if existed {
@@ -709,7 +709,7 @@ func (a *Authorizer) DeleteGroup(ctx context.Context, actor Subject, tenant, id 
 	revoking := &reachCheck{on: group, leaves: true, frozen: freeze != "", bound: bound[GroupScope]}
 	stops := revoking.frozen || revoking.bound
 	if stops && len(a.labels) == 0 {
-		if existed, err = groupExists(ctx, a.db, tenant, id); err != nil {
+		if existed, err = a.groupExists(ctx, a.db, tenant, id); err != nil {
 			return err
 		}
 		if existed {
@@ -743,7 +743,7 @@ func (a *Authorizer) DeleteGroup(ctx context.Context, actor Subject, tenant, id 
 		if err != nil {
 			return ChangeEvent{}, err
 		}
-		exists, err := groupExists(ctx, tx, tenant, id)
+		exists, err := a.groupExists(ctx, tx, tenant, id)
 		if err != nil {
 			return ChangeEvent{}, err
 		}
@@ -773,7 +773,7 @@ func (a *Authorizer) DeleteGroup(ctx context.Context, actor Subject, tenant, id 
 		if err := a.notOwnedGroups(ctx, tx, tenant, []string{id}); err != nil {
 			return ChangeEvent{}, err
 		}
-		reached, err := upOf(ctx, tx, tenant, id, a.cfg.Now())
+		reached, err := a.upOf(ctx, tx, tenant, id, a.cfg.Now())
 		if err != nil {
 			return ChangeEvent{}, err
 		}
@@ -813,9 +813,9 @@ func (a *Authorizer) DeleteGroup(ctx context.Context, actor Subject, tenant, id 
 // upOf reads, on q, the keys of a group and the groups it is in, through those they are in, at now,
 // sorted. Each group's are looked up by its key (groupsAbove), so a generic plan can't join them to
 // every member of the tenant.
-func upOf(ctx context.Context, q DB, tenant, id string, now time.Time) ([]string, error) {
+func (a *Authorizer) upOf(ctx context.Context, q DB, tenant, id string, now time.Time) ([]string, error) {
 	var up []string
-	err := byIndexes(ctx, q, stmt(collecting(&up, collectStrings), `
+	err := a.byIndexes(ctx, q, stmt(collecting(&up, collectStrings), `
 		WITH RECURSIVE up(id) AS (
 		  SELECT $2::text COLLATE "C"
 		  UNION
@@ -831,9 +831,9 @@ func upOf(ctx context.Context, q DB, tenant, id string, now time.Time) ([]string
 // hundreds, and EXISTS, planned for the first, read every tenant's groups to find it sooner than
 // the key's index would, as the planner costs it. Unseen, the id counts as one of the ids' distinct
 // values, and a tenant has each at most once.
-func groupExists(ctx context.Context, q DB, tenant, id string) (bool, error) {
+func (a *Authorizer) groupExists(ctx context.Context, q DB, tenant, id string) (bool, error) {
 	var exists bool
-	err := byIndexes(ctx, q, stmt(into(&exists), `SELECT EXISTS (SELECT FROM rbac_groups WHERE tenant = $1 AND id = (SELECT $2::text))`, tenant, id))
+	err := a.byIndexes(ctx, q, stmt(into(&exists), `SELECT EXISTS (SELECT FROM rbac_groups WHERE tenant = $1 AND id = (SELECT $2::text))`, tenant, id))
 	return exists, err
 }
 
@@ -1964,7 +1964,7 @@ func (a *Authorizer) reachOf(ctx context.Context, q DB, tenant string, add, remo
 	}
 	if r.losing {
 		var err error
-		if r.activations, err = activationsLeaving(ctx, q, tenant, r.leaving(add, remove), keys, now); err != nil {
+		if r.activations, err = a.activationsLeaving(ctx, q, tenant, r.leaving(add, remove), keys, now); err != nil {
 			return reach{}, err
 		}
 	}
@@ -2005,7 +2005,7 @@ func (a *Authorizer) reachOf(ctx context.Context, q DB, tenant string, add, remo
 // and of the identities in the groups among them, made through one of keys, the groups the change
 // reaches as stored, which their leaving may cut short or end (unrest). Each holder's are found by
 // its key, as restingOn finds them, so a generic plan reads no other activation of the tenant.
-func activationsLeaving(ctx context.Context, q DB, tenant string, leaving []Member, keys []string, now time.Time) ([]activated, error) {
+func (a *Authorizer) activationsLeaving(ctx context.Context, q DB, tenant string, leaving []Member, keys []string, now time.Time) ([]activated, error) {
 	var identities, groups []string
 	for _, m := range leaving {
 		if m.Principal.Kind == Group {
@@ -2022,7 +2022,7 @@ func activationsLeaving(ctx context.Context, q DB, tenant string, leaving []Memb
 	identities = slices.Compact(slices.Sorted(slices.Values(identities)))
 	groups = slices.Compact(slices.Sorted(slices.Values(groups)))
 	var found []activated
-	err := byIndexes(ctx, q, stmt(func(rows pgx.Rows) error {
+	err := a.byIndexes(ctx, q, stmt(func(rows pgx.Rows) error {
 		var err error
 		found, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (activated, error) {
 			var x activated

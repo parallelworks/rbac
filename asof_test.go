@@ -558,6 +558,58 @@ func TestAHooksAuthorizerOfAsOfsTransactionRefusesItHoweverItIsMade(t *testing.T
 	}
 }
 
+// A change on the Authorizer AsOf's read is given reads what it decides by before AsOf refuses it,
+// at its transaction. A read there that ran as the present, as DeleteGroup's of the group and those
+// above it and ChangeMembers' of the activations of a member leaving, refused the read's own call
+// as ErrRollback, telling the host its transaction must be rolled back, on a pool too. It is
+// refused as a read as of a time changes nothing (ErrInvalid).
+func TestAChangeWithinAsOfsReadIsRefusedAsAReadNotAsASavepointStanding(t *testing.T) {
+	manager := rbac.RoleDefinition{ID: "tenant.groups", Permissions: []rbac.Permission{rbac.ManageGroups}, ResourceTypes: []string{rbac.TenantScope}}
+	h := labeled(t, func(c *rbac.Config) { c.Catalog = append(c.Catalog, manager, groupMembers) })
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	owner, u := h.as(t, "owner"), h.as(t, "u")
+	h.seed(t, grant(rbac.TenantRoot("t1"), "tenant.groups", rbac.User, "owner"))
+	if err := h.authz.SetGroup(ctx, owner, "t1", rbac.GroupDefinition{ID: "g1", Name: "g1"}); err != nil {
+		t.Fatal(err)
+	}
+	h.seed(t, grant(rbac.Scope{Type: rbac.GroupScope, ID: "g1"}, "group.members", rbac.User, "owner"))
+	if err := h.authz.ChangeMembers(ctx, owner, "t1", []rbac.Member{{Group: "g1", Principal: u.Principal}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	at := dbNow(t, h)
+	for name, change := range map[string]func(*rbac.Authorizer) error{
+		"DeleteGroup": func(a *rbac.Authorizer) error { return a.DeleteGroup(ctx, owner, "t1", "g1") },
+		"ChangeMembers removing a member": func(a *rbac.Authorizer) error {
+			return a.ChangeMembers(ctx, owner, "t1", nil, []rbac.Member{{Group: "g1", Principal: u.Principal}})
+		},
+	} {
+		for _, onTx := range []bool{false, true} {
+			func() {
+				tx, err := h.pool.Begin(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+				a := h.authz
+				if onTx {
+					a = a.WithTx(tx)
+				}
+				var got error
+				if err := a.AsOf(ctx, "t1", at, func(b *rbac.Authorizer) error {
+					got = change(b)
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if !errors.Is(got, rbac.ErrInvalid) || errors.Is(got, rbac.ErrRollback) {
+					t.Errorf("%s within AsOf's read (on the host's transaction: %v): %v", name, onTx, got)
+				}
+			}()
+		}
+	}
+}
+
 // A Filter condition of no time, run on the host's transaction where AsOf's settings stand, within
 // its read or where its savepoint was left standing, read history's views as the tables, and kept
 // what a grant deleted since gave, as no call there may. It keeps no row there; one of the time,
