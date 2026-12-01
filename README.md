@@ -88,8 +88,9 @@ if err := authz.Authorize(ctx, subject, "cluster:login", cluster); err != nil {
   other roles a scope grants beside it, and however many permissions the role holds; where the actor
   holds the same grants above the scopes, as all on the tenant, it walks them, finds which give each
   permission, how long they last and which of them to read for an end once for all those scopes,
-  each scope walking only those it holds on itself or on the containers between it and those, as its
-  workspace, and reading only the conditions it decides by; and the denies on a scope's path, and
+  and what they prove of a grant of no condition, each scope walking only those it holds on itself
+  or on the containers between it and those, as its workspace, however deep, and reading only the
+  conditions it decides by; and the denies on a scope's path, and
   those exempting the actor until a time, are indexed by what they list where that is less than what
   the actor's roles give. Redoing them for each, adding a member to a group granted a role on 1,000
   clusters took 9.9 s by an actor holding conditional grants, ending after, of 300 roles giving what
@@ -97,7 +98,9 @@ if err := authz.Authorize(ctx, subject, "cluster:login", cluster); err != nil {
   role listing 64 roles of 1,000 permissions, beside one such grant of a role giving one of them,
   against 0.2 s without it, and 12.1 s granted other roles on each cluster, by an actor holding such
   grants of 300 roles giving one permission each, nothing asked, and 13.7 s by one holding 300 roles
-  of more permissions than asked giving them and 300 giving none; on 5,000 clusters, by an actor
+  of more permissions than asked giving them and 300 giving none, 3.8 s where only those giving
+  none held more; on 1,000 clusters, by one holding a role of 1,000 permissions on the tenant and
+  another role on each cluster, 4.4 s, against 0.15 s without those; on 5,000 clusters, by an actor
   holding conditional grants of 300 roles on the tenant, 5.9 s, against 0.4 s without them, 4.7 s
   holding a grant on each cluster too, and 8.7 s holding one on each cluster's workspace, against
   2.8 s with every cluster in one; and on 200 clusters, by one holding 100 roles of 1,000
@@ -1843,9 +1846,10 @@ the package's uses foreign data, so none of the roles needs any.
   its text where it isn't an error, matches `rbac.ErrRollback`: close what the hook opened, roll the
   host's transaction back whatever else the error matches, and run it again from its start. Until it
   rolls back, every check, list, search and change on that transaction refuses it as
-  `rbac.ErrRollback` too, but those of the Authorizer an `AsOf` read is given, rather than read the
-  past as the present, and a `Filter` condition but one that read built keeps no row there; that
-  costs no round trip, as the statement each call sends first reads `rbac.as_of` too. `History`,
+  `rbac.ErrRollback` too, but those of the Authorizer an `AsOf` read is given, not one a hook given
+  the read's transaction makes of it with `WithTx`, rather than read the past as the present, and
+  a `Filter` condition but one that read built keeps no row there; that costs no round trip, as
+  the statement each call sends first reads `rbac.as_of` too. `History`,
   `Export`, `PruneHistory`, `Migrate` and another `AsOf` fail there too, though as other errors. A
   call that sends no statement, as `Holding` where no label dimension is declared, `Conflicts`
   where none is exclusive, or an `Apply` of no binding, reads nothing there, and answers as it would.
