@@ -3445,7 +3445,8 @@ func savepoint(ctx context.Context, db DB, fn func(pgx.Tx) error) (err error) {
 	if err != nil {
 		return rollingBack(ctx, tx, err)
 	}
-	return ended(tx, finish(ctx, tx.Commit))
+	_, nested := db.(pgx.Tx)
+	return released(tx, finish(ctx, tx.Commit), nested)
 }
 
 // stands is end, the failure of tx's release or rollback, where it leaves tx standing, matching
@@ -3466,6 +3467,20 @@ func stands(tx pgx.Tx, end error) error {
 // ended is end, tx's release or rollback's failure, matching ErrRollback where it stands.
 func ended(tx pgx.Tx, end error) error {
 	return cmp.Or(stands(tx, end), end)
+}
+
+// released is end, the failure of tx's commit or release, as ended says, but where tx isn't known
+// to be a savepoint of a transaction under way, nested, not read once PostgreSQL answered it: a
+// transaction of its own then ended, and a pool's Tx has handed its connection back to the pool,
+// where another goroutine can have begun on it already, so read there, a host's wrapper around a
+// pool raced it, and could say a transaction of that goroutine's stood. A savepoint's release
+// PostgreSQL refuses aborts its transaction, so nothing done in it can commit or be read.
+func released(tx pgx.Tx, end error, nested bool) error {
+	var pg *pgconn.PgError
+	if !nested && (errors.As(end, &pg) || errors.Is(end, pgx.ErrTxCommitRollback)) {
+		return end
+	}
+	return ended(tx, end)
 }
 
 // rollingBack rolls tx back once err, its call's, failed it, and returns err, joined with what

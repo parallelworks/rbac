@@ -1532,7 +1532,11 @@ flowchart TB
   sending no batch (`plannedQuery`, `plannedSteps`), `AsOf`'s and the one `repeatableRead` rolls
   back, reads the connection once it fails (`stands`): still open, and in a transaction, it stands,
   and the call's error, or the error a panic through it panics with again, matches `ErrRollback`,
-  which tells the host to roll back. As a host may yet go on in that transaction, the statement
+  which tells the host to roll back. But a commit or release PostgreSQL refused, of what isn't known
+  to be a savepoint, as on a host's wrapper around a pool, isn't read (`released`): a transaction of
+  its own then ended, and a pool's `Tx` has handed its connection back, so the read raced another
+  goroutine beginning on it, and said its transaction stood; a savepoint's release refused aborts
+  the host's transaction, so nothing in it can commit or be read. As a host may yet go on in that transaction, the statement
   setting planner settings that every read and change sends first (`settingBatch`) reads
   `rbac.as_of` too, in the same round trip, and every check, list, search and change but one on the
   transaction `AsOf`'s read runs in (`asOfTx`) refuses one where it is set (`settingsSet`), and a

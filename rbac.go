@@ -800,9 +800,13 @@ var (
 	// AsOf's reading of the past too, stays in the host's transaction, so roll it back, whatever else
 	// the error matches, and close what the hook opened first. A panic through such a call is panicked
 	// again as an error joining one matching it and the panic's value, or that value's text where it
-	// isn't an error. Until the host rolls back, a check, list, search or change on a transaction
-	// AsOf's savepoint left its settings in matches it too, but on the Authorizer AsOf's read is
-	// given, as one made within that read on another Authorizer of the transaction does.
+	// isn't an error. A release PostgreSQL refused on such a DB but a pgx.Tx, which aborts the host's
+	// transaction, so nothing in it can commit or be read, isn't matched: the call can't tell a
+	// savepoint there from a transaction of its own that refused commit, whose connection a pool may
+	// have handed to another goroutine by then. Until the host rolls back, a check, list, search or
+	// change on a transaction AsOf's savepoint left its settings in matches it too, but on the
+	// Authorizer AsOf's read is given, as one made within that read on another Authorizer of the
+	// transaction does.
 	ErrRollback = errors.New("rbac: the call's savepoint stands in the host's transaction, which must be rolled back")
 )
 
@@ -1740,7 +1744,7 @@ func plannedQuery(ctx context.Context, q DB, settings []setting, sql string, arg
 			if err != nil {
 				return rollingBack(ctx, tx, err)
 			}
-			return ended(tx, finish(ctx, tx.Commit))
+			return released(tx, finish(ctx, tx.Commit), false)
 		}}, nil
 	}
 	_, past := q.(asOfTx)

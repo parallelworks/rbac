@@ -6494,6 +6494,91 @@ func TestASavepointLeftStandingOnAHostsDBSaysToRollItBack(t *testing.T) {
 	}
 }
 
+// failingCommit is a host's DB around a pool, as unbatched, whose transactions run after once their
+// commit fails, as a host's wrapper tracing them does its own work then.
+type failingCommit struct {
+	unbatched
+	after func()
+}
+
+func (f failingCommit) Begin(ctx context.Context) (pgx.Tx, error) {
+	tx, err := f.unbatched.Begin(ctx)
+	return failingCommitTx{tx, f.after}, err
+}
+
+type failingCommitTx struct {
+	pgx.Tx
+	after func()
+}
+
+func (tx failingCommitTx) Commit(ctx context.Context) error {
+	err := tx.Tx.Commit(ctx)
+	if err != nil {
+		tx.after()
+	}
+	return err
+}
+
+// On a host's DB around a pool, a change whose commit PostgreSQL refused, its transaction ended
+// and its connection handed back to the pool, read that connection to tell whether a savepoint
+// stood: another goroutine could be using it by then, which raced the read, and where it had
+// begun a transaction, the change said, as ErrRollback, that a transaction it was in no longer
+// must be rolled back.
+func TestAChangeWhoseCommitIsRefusedOnAHostsPoolDoesntReadTheConnectionItHandedBack(t *testing.T) {
+	pool := pgtest.Open(t, "pool_max_conns=1")
+	h := setupOn(t, pool, func(c *rbac.Config) {
+		c.OnChange = func(ctx context.Context, tx pgx.Tx, _ rbac.ChangeEvent) error {
+			_, err := tx.Exec(ctx, `INSERT INTO refused VALUES (1)`)
+			return err
+		}
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	for _, q := range []string{
+		`CREATE TABLE refused (i int)`,
+		`CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused at commit'; END $$`,
+		`CREATE CONSTRAINT TRIGGER refuse AFTER INSERT ON refused DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION refuse()`,
+	} {
+		if _, err := pool.Exec(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	owner, u := h.as(t, "owner"), h.as(t, "u")
+	// Another goroutine takes the pool's one connection as the commit hands it back, and begins a
+	// transaction on it, which reads nothing, so takes no transaction id, before the change goes on.
+	var wg sync.WaitGroup
+	done := make(chan struct{})
+	defer wg.Wait()
+	defer close(done)
+	var once sync.Once
+	a, err := rbac.New(failingCommit{unbatched{pool}, func() {
+		once.Do(func() {
+			begun := make(chan error, 1)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				tx, err := pool.Begin(ctx)
+				begun <- err
+				if err == nil {
+					<-done
+					_ = tx.Rollback(context.WithoutCancel(ctx))
+				}
+			}()
+			if err := <-begun; err != nil {
+				t.Error(err)
+			}
+		})
+	}}, h.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = a.Apply(ctx, owner, cluster, rbac.Change{Grant: []rbac.Binding{{Role: "cluster.login", Principal: u.Principal}}})
+	var pg *pgconn.PgError
+	if !errors.As(err, &pg) || pg.Message != "refused at commit" || errors.Is(err, rbac.ErrRollback) {
+		t.Errorf("Apply whose commit was refused: %v", err)
+	}
+}
+
 func TestWithTxCommitsWithTheHost(t *testing.T) {
 	h := setup(t)
 	ctx := t.Context()
