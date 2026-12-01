@@ -1878,35 +1878,87 @@ func (a *Authorizer) authoritiesIn(ctx context.Context, q DB, actor Subject, ten
 	aus := make([]authority, len(on))
 	common := map[string]*heldCommon{}
 	// Where many scopes hold the same grants above them, they share what of the index is found of
-	// those, each finding its own on the scope itself apart (heldCommon).
-	baseAt, ownAt, full, bases := make([][]int, len(on)), make([][]int, len(on)), make([]string, len(on)), make([]string, len(on))
+	// those, each finding its own apart (heldCommon): those on the scope and the containers nearest
+	// it, as deep as leaves the rest the same as other scopes'. Split only at the scope itself, a
+	// grant of the actor's on each scope's workspace left every scope its own, and adding a member to
+	// a group granted a role on 5,000 clusters, by an actor holding conditional grants of 300 roles
+	// on the tenant and a grant on each cluster's workspace, took 8.7 s, against 2.8 s with every
+	// cluster in one.
+	type splitAt struct {
+		key           string
+		baseAt, ownAt []int
+	}
+	full, splits := make([]string, len(on)), make([][]splitAt, len(on))
+	// A scope holding the same grants as another shares them all, so it isn't split, nor is what it
+	// would split on found: split, a change to members reaching 1,000 clusters of one workspace where
+	// the actor held a grant took 8% longer, and finding for each what it would split on, 11%.
+	whole := map[string]int{}
 	for i := range on {
 		full[i] = positionsKey(heldAt[i])
-		bases[i] = full[i]
-		for j, k := range heldAt[i] {
-			if held[k].scope == paths[i][0] {
-				ownAt[i] = append(ownAt[i], j)
-			}
+		whole[full[i]]++
+	}
+	// Only where several scopes would find those above them apart, each holding no more below them:
+	// for one, or one holding most of its grants below them, it costs more than it saves, and a
+	// change to members reaching a cluster where the actor held 300 grants took 4% longer.
+	splitting := map[string]int{}
+	// Every path holds the tenant's scope, where the actor's grants mostly are: those told once for
+	// the call, as compared with each path's scopes, they took a change reaching 5,000 clusters 2%
+	// longer.
+	tenantKey := TenantRoot(tenant).Key()
+	onTenant := make([]bool, len(held))
+	for k, h := range held {
+		onTenant[k] = h.scope == tenantKey
+	}
+	var depthOf, count []int
+	for i := range on {
+		if whole[full[i]] > 1 {
+			continue
 		}
-		if n := len(heldAt[i]) - len(ownAt[i]); len(ownAt[i]) > 0 && n > 0 {
-			above := make([]int, 0, n)
-			baseAt[i] = make([]int, 0, n)
+		// How deep on its path each grant is, and how many are at each depth.
+		depthOf = slices.Grow(depthOf[:0], len(heldAt[i]))[:len(heldAt[i])]
+		count = slices.Grow(count[:0], len(paths[i]))[:len(paths[i])]
+		clear(count)
+		atTenant := slices.Index(paths[i], tenantKey)
+		for j, k := range heldAt[i] {
+			d := atTenant
+			if !onTenant[k] {
+				d = slices.Index(paths[i], held[k].scope)
+			}
+			depthOf[j] = d
+			count[d]++
+		}
+		// Each depth adding grants below it, nearest first.
+		below := 0
+		for d := 1; d < len(paths[i]); d++ {
+			below += count[d-1]
+			if n := len(heldAt[i]) - below; below > n {
+				break
+			}
+			if count[d-1] == 0 {
+				continue
+			}
+			own, base, above := make([]int, 0, below), make([]int, 0, len(heldAt[i])-below), make([]int, 0, len(heldAt[i])-below)
 			for j, k := range heldAt[i] {
-				if held[k].scope != paths[i][0] {
-					above, baseAt[i] = append(above, k), append(baseAt[i], j)
+				if depthOf[j] < d {
+					own = append(own, j)
+				} else {
+					base, above = append(base, j), append(above, k)
 				}
 			}
-			bases[i] = positionsKey(above)
+			splits[i] = append(splits[i], splitAt{key: positionsKey(above), baseAt: base, ownAt: own})
+			splitting[splits[i][len(splits[i])-1].key]++
 		}
 	}
-	// Only where several scopes would find those above them apart, each holding no more on itself:
-	// for one, or one holding most of its grants on itself, it costs more than it saves, and a
-	// change to members reaching a cluster where the actor held 300 grants took 4% longer.
-	split := func(i int) bool { return len(ownAt[i]) > 0 && len(ownAt[i]) <= len(baseAt[i]) }
-	splitting := map[string]int{}
+	// Each scope splits at the nearest depth whose grants above it another scope splits on too, and
+	// only where one still does once each has chosen.
+	chosen, sharing := make([]*splitAt, len(on)), map[string]int{}
 	for i := range on {
-		if split(i) {
-			splitting[bases[i]]++
+		for n := range splits[i] {
+			if sp := &splits[i][n]; splitting[sp.key] > 1 {
+				chosen[i] = sp
+				sharing[sp.key]++
+				break
+			}
 		}
 	}
 	for i, r := range on {
@@ -1922,12 +1974,12 @@ func (a *Authorizer) authoritiesIn(ctx context.Context, q DB, actor Subject, ten
 		aus[i].values, aus[i].subjects = values, parsed
 		k := full[i]
 		ck := k
-		if split(i) && splitting[bases[i]] > 1 {
-			ck = bases[i]
-			aus[i].index.ownAt = ownAt[i]
+		if sp := chosen[i]; sp != nil && sharing[sp.key] > 1 {
+			ck = sp.key
+			aus[i].index.ownAt = sp.ownAt
 			// Where the others are all after them, the grants common is of are at their own positions.
-			if baseAt[i][len(baseAt[i])-1] >= len(baseAt[i]) {
-				aus[i].index.baseAt = baseAt[i]
+			if sp.baseAt[len(sp.baseAt)-1] >= len(sp.baseAt) {
+				aus[i].index.baseAt = sp.baseAt
 			}
 		}
 		if common[ck] == nil {
@@ -2608,7 +2660,7 @@ func (au authority) readFrom(ends []ending, left []Role, latest func(Role) time.
 		pending[role] = true
 	}
 	looked := map[Permission]bool{}
-	gone := 0
+	gone, spent, kept := 0, 0, 0
 	for j, e := range ends {
 		for ; gone < len(walk) && latest(walk[gone]).Before(e.until); gone++ {
 			delete(pending, walk[gone])
@@ -2623,6 +2675,7 @@ func (au authority) readFrom(ends []ending, left []Role, latest func(Role) time.
 			looked[p] = true
 			if of := gv.of[p]; len(of) <= len(pending) {
 				readingEntries(len(of))
+				spent += len(of)
 				for _, role := range of {
 					if pending[role] {
 						from[role] = e.until
@@ -2630,6 +2683,7 @@ func (au authority) readFrom(ends []ending, left []Role, latest func(Role) time.
 					}
 				}
 			} else {
+				spent += len(pending)
 				for role := range pending {
 					if r, _ := au.roles.role(role); au.roles.givesAny(role, r, p) {
 						from[role] = e.until
@@ -2640,6 +2694,21 @@ func (au authority) readFrom(ends []ending, left []Role, latest func(Role) time.
 			if len(pending) == 0 {
 				break
 			}
+		}
+		// Those still left were asked about every permission e asks, here or for a sooner end, and
+		// give none: kept for e's role, as the direct path keeps them, so another scope granting it
+		// beside other roles walks them no more, where the walk looked up at least as many roles as
+		// that keeps. Kept only for the ends together, where a group was granted other roles on each
+		// of 1,000 clusters, roles of more permissions than asked, 300 giving what was asked and 300
+		// giving nothing asked, had each walk every asked permission's 300 roles, 13.7 s, where one
+		// granted the same roles on each took 1.3 s; kept whatever the walk cost, an Apply granting
+		// 1,000 roles beside 300 roles giving nothing asked, its walk looking up next to nothing,
+		// kept 300,000 and took a fifth longer.
+		if keep && len(pending) > 0 && spent >= kept+len(pending) {
+			for role := range pending {
+				gv.givesNothing(role, e.def.ID)
+			}
+			kept += len(pending)
 		}
 	}
 	// Those still left were asked about every permission each end asks, and give none: kept for
