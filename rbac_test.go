@@ -15224,6 +15224,50 @@ func TestAChangeKeepsWhatItsWalkFoundOnlyWhereTheWalkCostMore(t *testing.T) {
 	}
 }
 
+// A change deciding many conditional grants of one action builds what their conditions read once
+// for the action, not once for each grant: built for each, a change to members reaching 5,000
+// clusters, by an actor holding conditional grants of 300 roles giving the power to change grants,
+// spent a third of its time copying it, 3.5 s where it takes 2.3 s.
+func TestAChangeBuildsWhatConditionsReadOnceForEachAction(t *testing.T) {
+	const few, many = 10, 200
+	var catalog []rbac.RoleDefinition
+	for i := range many {
+		catalog = append(catalog, rbac.RoleDefinition{ID: rbac.Role(fmt.Sprintf("cluster.power%03d", i)), Permissions: []rbac.Permission{grantC}, ResourceTypes: []string{"cluster"}})
+	}
+	h := setup(t, func(c *rbac.Config) { c.Catalog = append(slices.Clone(c.Catalog), catalog...) })
+	ctx := t.Context()
+	// Each holds the power for good, and grants of roles giving it under a condition.
+	var gs []rbac.Grant
+	for id, n := range map[string]int{"few": few, "many": many} {
+		gs = append(gs, grant(cluster.Scope(), "cluster.admin", rbac.User, id))
+		for _, role := range catalog[:n] {
+			g := grant(cluster.Scope(), role.ID, rbac.User, id)
+			g.Condition = rbac.Condition{Expression: `request.attributes.n == 1`}
+			gs = append(gs, g)
+		}
+	}
+	h.seed(t, gs...)
+	to := h.as(t, "to").Principal
+	bs := []rbac.Binding{{Role: "cluster.login", Principal: to}}
+	built := 0
+	rbac.SetBuildingVars(t, func() { built++ })
+	building := func(id string) int {
+		t.Helper()
+		built = 0
+		actor := h.as(t, id)
+		actor.Attributes = map[string]any{"n": 1}
+		if err := h.authz.Apply(ctx, actor, cluster, rbac.Change{Grant: bs}); err != nil {
+			t.Fatal(err)
+		}
+		return built
+	}
+	byFew, byMany := building("few"), building("many")
+	t.Logf("granting a role built what conditions read %d times by an actor holding %d conditional grants of the power, and %d by one holding %d", byFew, few, byMany, many)
+	if byMany > byFew {
+		t.Errorf("granting a role built what conditions read %d times by an actor holding %d conditional grants of the power, and %d by one holding %d", byFew, few, byMany, many)
+	}
+}
+
 func TestEachPermissionIsDecidedOnItsOwnBudgets(t *testing.T) {
 	h, guardian := guarded(t)
 	ctx := t.Context()

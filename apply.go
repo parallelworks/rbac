@@ -2158,6 +2158,10 @@ func onPaths[T any](xs []T, scope func(T) string, paths [][]string) [][]T {
 	return out
 }
 
+// buildingVars runs as what a change's conditions read deciding an action is built, as a test
+// counts how many it builds.
+var buildingVars = func() {}
+
 // orDenied is a deny check that also denies what more does.
 func orDenied(denied, more func(Permission) bool) func(Permission) bool {
 	return func(p Permission) bool { return more(p) || denied(p) }
@@ -2186,10 +2190,16 @@ func (a *Authorizer) authorityOf(ctx context.Context, q DB, actor Subject, on Re
 		if valued != nil && a.labelPermission(action) {
 			vars = valued
 		}
+		buildingVars()
 		v := maps.Clone(vars())
 		v["action"] = string(action)
 		return v
 	}
+	// What conditions read deciding each action, built once for every grant they decide it for, as
+	// evaluating one reads the map and never writes it: built for each, a change to members reaching
+	// 5,000 clusters, by an actor holding conditional grants of 300 roles giving the power to change
+	// grants, built one for each grant on each cluster, a third of its time.
+	actions := map[Permission]map[string]any{}
 	// Each action on a budget of its own, as a check of it would be.
 	spends := map[Permission]*budget{}
 	spend := func(action Permission) *budget {
@@ -2304,7 +2314,15 @@ func (a *Authorizer) authorityOf(ctx context.Context, q DB, actor Subject, on Re
 		held: held, reads: &conditionReads{load: func(gs []holding) error { return a.conditionsOf(ctx, q, on.Tenant, gs) }}, roles: b.keepingSets(), given: map[heldKey][]lasting{}, powers: map[heldKey]powerLasting{}, kinds: map[kindsKey][]lasting{},
 		index: &heldIndex{}, asks: map[Role]map[Permission]bool{},
 		allows: func(h holding, action Permission) bool {
-			return !h.conditional || a.conds.holds(spend(action), h.Condition.Expression, with(vars, action))
+			if !h.conditional {
+				return true
+			}
+			v, ok := actions[action]
+			if !ok {
+				v = with(vars, action)
+				actions[action] = v
+			}
+			return a.conds.holds(spend(action), h.Condition.Expression, v)
 		},
 		denied: denied, handsOn: handsOn, denials: ds, exemptUntil: exemptUntil, exemptions: ex, excluded: excluded, subjects: subjects{},
 	}

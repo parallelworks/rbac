@@ -598,6 +598,15 @@ func SetSplittingGrants(t *testing.T, f func(n int)) {
 	t.Cleanup(func() { splittingGrants = old })
 }
 
+// SetBuildingVars runs f each time a change builds what its conditions read deciding an action,
+// until t ends.
+func SetBuildingVars(t *testing.T, f func()) {
+	t.Helper()
+	old := buildingVars
+	buildingVars = f
+	t.Cleanup(func() { buildingVars = old })
+}
+
 // SetWalkingGrants runs f each time a decision walks n of the actor's grants, until t ends.
 func SetWalkingGrants(t *testing.T, f func(n int)) {
 	t.Helper()
