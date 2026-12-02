@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -502,16 +503,28 @@ func SetReadingKeys(t *testing.T, f func()) {
 
 // BeforeStatement runs f once, the first time a change's transaction sends a statement whose text
 // holds marker once the change has read the time it decides at, or with anyTime, at any time, until
-// t ends.
+// t ends. t fails as it ends where no statement did: a statement rewritten since a test named its
+// text would otherwise have the test inject nothing, and pass testing nothing.
 func BeforeStatement(t *testing.T, marker string, anyTime bool, f func()) {
 	t.Helper()
 	old := watched
 	var once sync.Once
+	var ran atomic.Bool
 	watched = func(tx pgx.Tx, c *callClock) (pgx.Tx, func(error) error) {
 		w, end := old(tx, c)
-		return &beforeStatement{Tx: w, clock: c, marker: marker, anyTime: anyTime, f: func() { once.Do(f) }}, end
+		return &beforeStatement{Tx: w, clock: c, marker: marker, anyTime: anyTime, f: func() {
+			once.Do(func() {
+				ran.Store(true)
+				f()
+			})
+		}}, end
 	}
-	t.Cleanup(func() { watched = old })
+	t.Cleanup(func() {
+		watched = old
+		if !ran.Load() {
+			t.Errorf("no statement a change sent held %q, so what the test injects before it never ran", marker)
+		}
+	})
 }
 
 // beforeStatement is a change's transaction BeforeStatement watches.
@@ -554,6 +567,9 @@ func (b *beforeStatement) SendBatch(ctx context.Context, batch *pgx.Batch) pgx.B
 // HeldMarker is text only readHeld's statement, which reads an actor's or a subject's grants and
 // what binds it, holds.
 const HeldMarker = "SELECT 0, id, principal, scope, role, expires_at, conditional"
+
+// TenantsOfIdentity is the statement DeletePrincipalEverywhere reads an identity's tenants by.
+const TenantsOfIdentity = tenantsOfIdentity
 
 // EveryCustomRole is text only the statements reading every custom role of a tenant by the tenant
 // hold, as a list of them does.

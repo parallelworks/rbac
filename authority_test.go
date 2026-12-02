@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"os/exec"
 	"regexp"
 	"slices"
 	"strconv"
@@ -7503,7 +7504,7 @@ func TestDeletePrincipalEverywhereReadsItsTenantsAsOfOneMoment(t *testing.T) {
 		}
 	}
 	// As it reads whom eligibilities name as approvers: w granted in t3, and no longer its approver.
-	rbac.BeforeStatement(t, "approvers @>", true, func() {
+	rbac.BeforeStatement(t, rbac.TenantsOfIdentity, true, func() {
 		for _, q := range []string{
 			`INSERT INTO rbac_grants (tenant, scope_type, scope_id, principal_kind, principal_id, role) VALUES ('t3', 'cluster', 'c1', 'user', 'w', 'cluster.login')`,
 			`UPDATE rbac_eligibilities SET approvers = '{user:u}' WHERE tenant = 't3'`,
@@ -7522,6 +7523,32 @@ func TestDeletePrincipalEverywhereReadsItsTenantsAsOfOneMoment(t *testing.T) {
 	}
 	if len(left) > 0 {
 		t.Errorf("w still holds grants in %v", left)
+	}
+}
+
+// BeforeStatement fails its test where no statement a change sends holds its marker: the test above
+// named text its statement held until that named pg_catalog's @>, and from then on injected nothing,
+// and passed testing nothing. Run as a child, as a failing test is the outcome.
+func TestBeforeStatementFailsWhereNoStatementHoldsItsMarker(t *testing.T) {
+	if marker, ok := os.LookupEnv("RBAC_BEFORE_STATEMENT_CHILD"); ok {
+		h := setup(t)
+		rbac.BeforeStatement(t, marker, true, func() {})
+		if err := h.authz.DeletePrincipalEverywhere(t.Context(), host, identity("w")); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	for _, c := range []struct {
+		marker string
+		fails  bool
+	}{{"approvers @>", true}, {rbac.TenantsOfIdentity, false}} {
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestBeforeStatementFailsWhereNoStatementHoldsItsMarker$", "-test.v", "-test.count=1")
+		cmd.Env = append(os.Environ(), "RBAC_BEFORE_STATEMENT_CHILD="+c.marker)
+		out, err := cmd.CombinedOutput()
+		said := strings.Contains(string(out), "no statement a change sent held")
+		if failed := err != nil; failed != c.fails || said != c.fails {
+			t.Errorf("with the marker %q, the test failed: %t, saying no statement held it: %t\n%s", c.marker, failed, said, out)
+		}
 	}
 }
 
