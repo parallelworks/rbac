@@ -426,8 +426,16 @@ const asOfTime = `YYYY-MM-DD HH24:MI:SS.US TZH BC`
 // current schema being theirs.
 type asOfSet struct {
 	tenant, at, cluster, path string
+	// database is the oid of the database the read reads, which no setting holds.
+	database uint32
 	standIns
 }
+
+// databaseSQL is SQL for the oid of the session's database, as History's generation reads it: a
+// schema's oid is unique only within a database, and a database made from another as its template
+// copies them all, so of the databases of a cluster, which share its system identifier, the
+// database's alone tells the copy from the original.
+const databaseSQL = `(SELECT d.oid FROM pg_catalog.pg_database d WHERE d.datname OPERATOR(pg_catalog.=) pg_catalog.current_database())`
 
 // kept refuses, on tx, what a statement of AsOf's read left set otherwise, or another session left
 // otherwise since. The search_path alone doesn't keep the views first: a role without USAGE on
@@ -509,8 +517,8 @@ func (a *Authorizer) readAsOf(ctx context.Context, tx pgx.Tx, tenant string, at 
 		pg_catalog.set_config('plan_cache_mode', 'force_custom_plan', true), pg_catalog.set_config('jit', 'off', true),
 		pg_catalog.set_config('gin_fuzzy_search_limit', '0', true), pg_catalog.set_config('transaction_read_only', 'on', true),
 		pg_catalog.set_config('search_path', pg_catalog.quote_ident($3) || ', pg_temp, ' || pg_catalog.current_setting('search_path'), true),
-		pg_catalog.current_schema()`,
-		tenant, at, views.views).Scan(&set.tenant, &set.at, &set.cluster, nil, nil, nil, nil, &set.path, &current); err != nil {
+		pg_catalog.current_schema(), `+databaseSQL,
+		tenant, at, views.views).Scan(&set.tenant, &set.at, &set.cluster, nil, nil, nil, nil, &set.path, &current, &set.database); err != nil {
 		return standIns{}, err
 	}
 	if current != views.views {
@@ -520,7 +528,7 @@ func (a *Authorizer) readAsOf(ctx context.Context, tx pgx.Tx, tenant string, at 
 		return standIns{}, err
 	}
 	b := *a
-	b.db, b.asOf, b.asOfAt, b.asOfCluster, b.asOfViews, b.history, b.schema = tx, true, set.at, set.cluster, views.id, historyTable(schema), schema
+	b.db, b.asOf, b.asOfAt, b.asOfCluster, b.asOfDatabase, b.asOfViews, b.history, b.schema = tx, true, set.at, set.cluster, set.database, views.id, historyTable(schema), schema
 	b.cfg.Now = func() time.Time { return at }
 	// A change is refused before its transaction, so the host is never asked about one that can't
 	// be made.
