@@ -1573,7 +1573,10 @@ type Predicate struct {
 // its own statements read, so the host's session needn't name that schema on its search_path, and
 // one it names first holding a table or function of the same name isn't read in their place; the
 // host's role needs SELECT on the tables and EXECUTE on the function. One built within AsOf's read
-// names them by the read's search_path, whose views of the time stand in for the tables (AsOf).
+// names them by the read's search_path, whose views of the time stand in for the tables (AsOf), and
+// keeps no row but within a read of the same installation's views, at the same time, on the same
+// database cluster: run within another installation's read, as of another schema in the database
+// at the same time, it would read the other's history.
 // Column names are trusted host code; every value is an argument. It counts
 // only unconditional grants, and leaves out every resource a deny covers, conditional ones
 // included, so it never keeps one Authorize refuses: Reachable's Conditional and ConditionalExcept
@@ -1753,12 +1756,21 @@ func (a *Authorizer) Filter(ctx context.Context, s Subject, p Permission, tenant
 	// stand in for the tables, and the condition would keep what a grant deleted since gave. And one
 	// as of a time keeps none but where its read's settings stand: elsewhere, as once read returns,
 	// it would read the tables as they are now by a time past, keeping what a grant expired since
-	// gave.
+	// gave. Its read's, not those of a read of another installation in the database at the same
+	// time: it names the tables by the read's search_path, whose views then are the other's, which
+	// read the other's history, so it would keep what another installation's grants gave. So it
+	// keeps none but where the current schema is its read's views', by oid, which no rename or
+	// client_encoding changes, on its read's cluster: the views read every cluster's records, and
+	// another cluster's schema can have the oid, as one set up alike does. The views read only the
+	// read's tenant's rows, where one of another tenant finds none of its own.
 	guard := "pg_catalog.current_setting('gin_fuzzy_search_limit') = '0' AND pg_catalog.current_setting('client_encoding') = 'UTF8'"
 	pred.Args = append(pred.Args, args...)
 	if a.asOf {
-		guard += fmt.Sprintf(" AND pg_catalog.current_setting('rbac.as_of', true) = %s::pg_catalog.text", arg(len(pred.Args)))
-		pred.Args = append(pred.Args, a.asOfAt)
+		guard += fmt.Sprintf(` AND pg_catalog.current_setting('rbac.as_of', true) = %s::pg_catalog.text
+			AND pg_catalog.current_setting('rbac.as_of_cluster', true) = %s::pg_catalog.text
+			AND pg_catalog.to_regnamespace(pg_catalog.quote_ident(pg_catalog.current_schema()))::pg_catalog.oid OPERATOR(pg_catalog.=) %s::pg_catalog.oid`,
+			arg(len(pred.Args)), arg(len(pred.Args)+1), arg(len(pred.Args)+2))
+		pred.Args = append(pred.Args, a.asOfAt, a.asOfCluster, a.asOfViews)
 	} else {
 		guard += " AND coalesce(pg_catalog.current_setting('rbac.as_of', true), '') = ''"
 	}
