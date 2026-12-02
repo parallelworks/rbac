@@ -1405,10 +1405,16 @@ the package's uses foreign data, so none of the roles needs any.
 
 - **Tables:** `rbac.Migrate` creates them, prefixed `rbac_`, in the connection's current schema,
   in a database whose encoding is UTF8, and records what it applied in `rbac_migrations`. It never
-  runs by itself; a host with a migration tool of its own can apply `rbac.Migrations()` instead.
-  It applies each pending migration in a transaction of its own, which records it as it commits:
-  so a migration takes its locks in the order it names them, whatever was pending before it, and a
-  failure leaves the database at the last migration recorded, from which migrating again goes on.
+  runs by itself; a host with a migration tool of its own can apply `rbac.Migrations()` instead,
+  with the package's schema and then `pg_temp` alone on that session's search_path, as `Migrate`
+  sets it (`SET LOCAL search_path = <schema>, pg_temp`): the migrations compare catalog oids with
+  `regclass`es and run `rbac_as_of_views`, and an operator another role made of those types in any
+  schema the path names, after pg_catalog too, would be taken over pg_catalog's, and run as the role
+  migrating.
+  `Migrate` applies each pending migration in a transaction of its own, which records it as it
+  commits: so a migration takes its locks in the order it names them, whatever was pending before
+  it, and a failure leaves the database at the last migration recorded, from which migrating again
+  goes on.
   The package's calls don't check what the database was migrated to: make them from a replica only
   once its own migrations are applied, as `Migrate` returning nil says.
   Only the role owning the package's tables migrates them, the administrator's of
@@ -1794,8 +1800,10 @@ the package's uses foreign data, so none of the roles needs any.
   it and takes no lock on the tables, so the statements it runs by EXECUTE name pg_catalog's `unnest`
   and `array_agg`: they are parsed by the caller's search_path, and an overload of a text array in
   any schema on it, after pg_catalog too, was taken over them, and could have every check, list and
-  change read other members of a group, or none. Code before and after it run beside each other,
-  applied or not; until it is applied the function reads as before.
+  change read other members of a group, or none. It replaces `rbac_as_of_views` too, keeping the
+  same, so the administrator running it by hand makes the views it would on the package's schema
+  alone, whatever else the search_path names. Code before and after it run beside each other,
+  applied or not; until it is applied the functions read as before.
   Code from before advisory locks were keyed by SHA-256 must not run beside code after it, so a
   rolling upgrade across the two is unsafe: they key every lock apart, so a change by one waits for
   none by the other, and what each checks under its locks can change before it commits, as two
