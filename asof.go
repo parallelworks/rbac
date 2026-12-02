@@ -435,7 +435,7 @@ type asOfSet struct {
 // schema's oid is unique only within a database, and a database made from another as its template
 // copies them all, so of the databases of a cluster, which share its system identifier, the
 // database's alone tells the copy from the original.
-const databaseSQL = `(SELECT d.oid FROM pg_catalog.pg_database d WHERE d.datname OPERATOR(pg_catalog.=) pg_catalog.current_database())`
+const databaseSQL = `(SELECT db.oid FROM pg_catalog.pg_database db WHERE db.datname OPERATOR(pg_catalog.=) pg_catalog.current_database())`
 
 // kept refuses, on tx, what a statement of AsOf's read left set otherwise, or another session left
 // otherwise since. The search_path alone doesn't keep the views first: a role without USAGE on
