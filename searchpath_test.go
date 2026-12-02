@@ -986,3 +986,29 @@ func TestFiltersConditionReadsThePackagesObjectsWhateverSchemaTheSearchPathNames
 		}
 	}
 }
+
+// A session whose search_path finds rbac_grants in its temporary schema alone, as a temporary table
+// of that name stands before the package's, can't name the package's schema for Filter's condition:
+// Filter refuses it, as History does, rather than name the session's own table by no schema.
+func TestFilterRefusesASessionFindingThePackagesTablesInItsTemporarySchema(t *testing.T) {
+	h := setup(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	u := h.as(t, "u")
+	h.seed(t, grant(cluster.Scope(), "cluster.login", rbac.User, "u"))
+	var schema string
+	if err := h.pool.QueryRow(ctx, `SELECT current_schema()`).Scan(&schema); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := h.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	if _, err := tx.Exec(ctx, `CREATE TEMP TABLE rbac_grants (LIKE `+pgx.Identifier{schema, "rbac_grants"}.Sanitize()+` INCLUDING ALL) ON COMMIT DROP`); err != nil {
+		t.Fatal(err)
+	}
+	if pred, err := h.authz.WithTx(tx).Filter(ctx, u, login, "t1", "cluster", rbac.Columns{Tenant: "tenant", Path: "path"}, 1); !errors.Is(err, rbac.ErrInvalid) {
+		t.Errorf("Filter on a session finding rbac_grants in its temporary schema = %.80q, %v", pred.SQL, err)
+	}
+}
