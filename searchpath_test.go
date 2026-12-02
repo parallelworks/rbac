@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -809,6 +810,179 @@ func TestFiltersOwnKeyIsComparedByPgCatalogsEqualsWhateverTheSearchPathHolds(t *
 		}
 		if where, column := keptBy(t, p, pred); !slices.Equal(where, []string{"c2"}) || !slices.Equal(column, []string{"c2"}) {
 			t.Errorf("on search_path %s, the condition keeps %q in WHERE and %q as a column, not c2, which no deny denies", p.name, where, column)
+		}
+	}
+}
+
+// Shadows of the package's tables and function rbac_tenant_keys, which a role that may create in a
+// schema a host's session names before the package's could make there, each standing in for the
+// package's where Filter's condition named it unqualified. %[1]s names that schema, %[2]s the
+// package's.
+var shadows = map[string]string{
+	// rbac_denies holds no deny.
+	"rbac_denies": `CREATE TABLE %[1]s.rbac_denies (LIKE %[2]s.rbac_denies)`,
+	// rbac_grants turns u's workspace.admin on w1 into cluster.login on c0.
+	"rbac_grants": `CREATE TABLE %[1]s.rbac_grants AS SELECT * FROM %[2]s.rbac_grants;
+		UPDATE %[1]s.rbac_grants SET scope_type = 'cluster', scope_id = 'c0', scope = 'cluster:c0', role = 'cluster.login'
+		WHERE principal = 'user:u' AND role = 'workspace.admin'`,
+	// rbac_memberships suspends no one.
+	"rbac_memberships": `CREATE TABLE %[1]s.rbac_memberships AS SELECT * FROM %[2]s.rbac_memberships;
+		UPDATE %[1]s.rbac_memberships SET suspended = false`,
+	// rbac_expired records a run deleting by a year from now, as only a clock skewed ahead could.
+	"rbac_expired": `CREATE TABLE %[1]s.rbac_expired AS SELECT pg_catalog.now() + interval '1 year' AS until`,
+	// rbac_tenant_keys gives no key, so no deny is found binding anyone.
+	"rbac_tenant_keys": `CREATE FUNCTION %[1]s.rbac_tenant_keys(tenant text, keys text[]) RETURNS text[] IMMUTABLE LANGUAGE sql RETURN '{}'::text[]`,
+}
+
+// Filter's condition runs in the host's query, by the host's session's search_path, which can name
+// another schema before the package's, after pg_catalog or before it: it named the package's tables
+// and rbac_tenant_keys unqualified, so an object of the same name there stood in for each, and an
+// empty rbac_denies kept a resource a deny denied, as did a rbac_tenant_keys giving no key; a
+// rbac_grants kept what it granted, a rbac_memberships what a suspended subject's grants give, and
+// a rbac_expired dated ahead kept nothing. It names each by the package's schema, so in each of its
+// forms, in WHERE and as a column, it keeps what Authorize allows. As of a time it names them by
+// the read's search_path, whose views stand in for the tables first, and so reads the time's rows.
+func TestFiltersConditionReadsThePackagesObjectsWhateverSchemaTheSearchPathNamesFirst(t *testing.T) {
+	for _, form := range []struct {
+		name   string
+		grants func() []rbac.Grant
+	}{
+		{"an overlap of the path with the grants", func() []rbac.Grant {
+			return []rbac.Grant{grant(rbac.Scope{Type: "cluster", ID: "c1"}, "cluster.login", rbac.User, "u")}
+		}},
+		{"a test of the resource's own key", func() []rbac.Grant {
+			grants := []rbac.Grant{grant(rbac.Scope{Type: "cluster", ID: "c1"}, "cluster.login", rbac.User, "u")}
+			for i := 10; i < 20; i++ {
+				grants = append(grants, grant(rbac.Scope{Type: "cluster", ID: fmt.Sprintf("c%d", i)}, "cluster.login", rbac.User, "u"))
+			}
+			return grants
+		}},
+		{"a look-up of each key of the path", func() []rbac.Grant {
+			rbac.SetMaxContainerOverlap(t, 0)
+			return []rbac.Grant{grant(rbac.Scope{Type: "workspace", ID: "w2"}, "cluster.login", rbac.User, "u")}
+		}},
+	} {
+		for _, labels := range []string{"", "'{}'::text[]"} {
+			t.Run(form.name+" labeled "+labels, func(t *testing.T) {
+				h := setup(t)
+				if labels != "" {
+					h = setup(t, withLabels)
+				}
+				ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+				defer cancel()
+				hostTable(t, h)
+				u, v := h.as(t, "u"), h.as(t, "v")
+				// u: the form's grants, workspace.admin on c0's workspace, which gives no permission on a
+				// cluster, and cluster.login on c2, which a deny denies it, and on c3, deleted since at.
+				// v: cluster.login on c1, but suspended, so it holds only what the public does.
+				h.seed(t, append(form.grants(), grant(rbac.Scope{Type: "workspace", ID: "w1"}, "workspace.admin", rbac.User, "u"),
+					grant(rbac.Scope{Type: "cluster", ID: "c2"}, "cluster.login", rbac.User, "u"),
+					grant(rbac.Scope{Type: "cluster", ID: "c3"}, "cluster.login", rbac.User, "u"),
+					grant(rbac.Scope{Type: "cluster", ID: "c1"}, "cluster.login", rbac.User, "v"))...)
+				for _, q := range []string{
+					`INSERT INTO rbac_denies (tenant, scope_type, scope_id, id, principals, permissions) VALUES ('t1', 'cluster', 'c2', 'd', '{user:u}', '{cluster:login}')`,
+					`UPDATE rbac_memberships SET suspended = true WHERE tenant = 't1' AND principal = 'user:v'`,
+				} {
+					if _, err := h.pool.Exec(ctx, q); err != nil {
+						t.Fatal(err)
+					}
+				}
+				at := dbNow(t, h)
+				if _, err := h.pool.Exec(ctx, `DELETE FROM rbac_grants WHERE principal = 'user:u' AND scope = 'cluster:c3'`); err != nil {
+					t.Fatal(err)
+				}
+				columns := rbac.Columns{Tenant: "tenant", Path: "path", Labels: labels}
+				ofU, err := h.authz.Filter(ctx, u, login, "t1", "cluster", columns, 1)
+				if err != nil {
+					t.Fatal(err)
+				}
+				ofV, err := h.authz.Filter(ctx, v, login, "t1", "cluster", columns, 1)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var schema string
+				if err := h.pool.QueryRow(ctx, `SELECT current_schema()`).Scan(&schema); err != nil {
+					t.Fatal(err)
+				}
+				pkg, shadow := pgx.Identifier{schema}.Sanitize(), pgx.Identifier{schema + "_shadow"}.Sanitize()
+				if _, err := h.pool.Exec(ctx, `CREATE SCHEMA `+shadow); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() {
+					if _, err := h.pool.Exec(context.WithoutCancel(ctx), `DROP SCHEMA `+shadow+` CASCADE`); err != nil {
+						t.Errorf("drop schema %s: %v", shadow, err)
+					}
+				})
+				var paths []onPath
+				for _, name := range []string{shadow + ", " + pkg, "pg_catalog, " + shadow + ", " + pkg} {
+					cfg := h.pool.Config().Copy()
+					cfg.ConnConfig.RuntimeParams["search_path"] = name
+					pool, err := pgxpool.NewWithConfig(ctx, cfg)
+					if err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(pool.Close)
+					paths = append(paths, onPath{name: name, pool: pool})
+				}
+				for _, object := range slices.Sorted(maps.Keys(shadows)) {
+					if _, err := h.pool.Exec(ctx, fmt.Sprintf(shadows[object], shadow, pkg)); err != nil {
+						t.Fatal(err)
+					}
+					for _, p := range paths {
+						for _, c := range []struct {
+							pred rbac.Predicate
+							of   string
+							want []string
+						}{{ofU, "u", []string{"c1"}}, {ofV, "v", nil}} {
+							if where, column := keptBy(t, p, c.pred); !slices.Equal(where, c.want) || !slices.Equal(column, c.want) {
+								t.Errorf("with %s on search_path %s, %s's condition keeps %q in WHERE and %q as a column, not %q", object, p.name, c.of, where, column, c.want)
+							}
+						}
+					}
+					drop := `DROP TABLE ` + shadow + `.` + object
+					if object == "rbac_tenant_keys" {
+						drop = `DROP FUNCTION ` + shadow + `.rbac_tenant_keys(text, text[])`
+					}
+					if _, err := h.pool.Exec(ctx, drop); err != nil {
+						t.Fatal(err)
+					}
+				}
+				// As of a time, on a session naming the shadows after the package's schema, as AsOf
+				// requires, its condition reads the time's rows, c3's grant, by the views.
+				for object, def := range shadows {
+					if _, err := h.pool.Exec(ctx, fmt.Sprintf(def, shadow, pkg)); err != nil {
+						t.Fatalf("%s: %v", object, err)
+					}
+				}
+				tx, err := h.pool.Begin(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+				if _, err := tx.Exec(ctx, `SET LOCAL search_path = `+pkg+`, `+shadow); err != nil {
+					t.Fatal(err)
+				}
+				if err := h.authz.WithTx(tx).AsOf(ctx, "t1", at, func(b *rbac.Authorizer) error {
+					pred, err := b.Filter(ctx, u, login, "t1", "cluster", columns, 1)
+					if err != nil {
+						return err
+					}
+					rows, err := tx.Query(ctx, `SELECT id FROM clusters WHERE tenant = 't1' AND `+pred.SQL+` ORDER BY id`, pred.Args...)
+					if err != nil {
+						return err
+					}
+					kept, err := pgx.CollectRows(rows, pgx.RowTo[string])
+					if err != nil {
+						return err
+					}
+					if !slices.Equal(kept, []string{"c1", "c3"}) {
+						t.Errorf("as of the time, u's condition keeps %q, not c1 and c3", kept)
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			})
 		}
 	}
 }

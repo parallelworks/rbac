@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -1645,6 +1646,13 @@ func (a *Authorizer) Filter(ctx context.Context, s Subject, p Permission, tenant
 	// run in the host's query as its role. pg_catalog's reaches text's through the column's cast to
 	// it, which an index on the column serves as it did.
 	above, denied := a.reaching(resourceType), a.reaching(resourceType)
+	// The host's columns stand in the condition as placeholders until the package's objects it names
+	// are qualified (qualified), so none of the host's text is read as one of them.
+	host := cols
+	cols = Columns{Tenant: hostTenant, Path: hostPath}
+	if host.Labels != "" {
+		cols.Labels = hostLabels
+	}
 	// A row's own key is its path's first, at the array's lower bound: an array can start from any
 	// subscript, and one stored from 0 holds its second key, a container's, at 1, which no deny or
 	// grant on a resource of the type names.
@@ -1700,7 +1708,7 @@ func (a *Authorizer) Filter(ctx context.Context, s Subject, p Permission, tenant
 			string(p), resourceType,
 		}, through...), counts.public, perm, wildcard, denied, counts.members)
 	}
-	resources, containers, past, err := a.grantCounts(ctx, custom, alone, a.contains(resourceType), broadMore, filterArgs(above))
+	resources, containers, past, schema, err := a.grantCounts(ctx, custom, alone, a.contains(resourceType), broadMore, filterArgs(above))
 	if err != nil {
 		return Predicate{}, err
 	}
@@ -1749,7 +1757,75 @@ func (a *Authorizer) Filter(ctx context.Context, s Subject, p Permission, tenant
 		guard += " AND coalesce(pg_catalog.current_setting('rbac.as_of', true), '') = ''"
 	}
 	pred.SQL = "(" + guard + " AND " + pred.SQL + kept + ")"
+	// The host's query runs by its session's search_path, which can name another schema before the
+	// package's, holding a table or function named as one of the package's: an empty rbac_denies
+	// there lifted every deny, and a rbac_grants granted what it holds. So the condition names each by
+	// the schema whose rbac_grants Filter's statement counted, as the package's statements read every
+	// table there, as it names pg_catalog's operators. But as of a time, where the read's
+	// search_path names the views' schema first, holding a view of every table the condition reads,
+	// and then the session's, whose current schema AsOf requires be the package's, as it finds its
+	// views beside it: so no other schema's object stands in for one, and named by a schema, the
+	// condition run once the read returned would read the views without its settings and fail, or
+	// the tables as they are now, where its guard has it keep no row.
+	if !a.asOf {
+		pred.SQL = qualified(pred.SQL, schemaNamed(schema))
+	}
+	pred.SQL = strings.NewReplacer(hostTenant, host.Tenant, hostPath, host.Path, hostLabels, host.Labels).Replace(pred.SQL)
 	return pred, nil
+}
+
+// The placeholders of Filter's condition for the host's columns.
+const (
+	hostTenant = "\x00tenant\x00"
+	hostPath   = "\x00path\x00"
+	hostLabels = "\x00labels\x00"
+)
+
+// qualified is sql, Filter's condition, with each of the package's objects it names unqualified, a
+// table or function whose name starts rbac_, named by schema: as the host's search_path finds it,
+// an object of the same name in a schema the path names first would stand in for it. It passes
+// over literals and quoted identifiers, and names already qualified, as history's, and a column of
+// a row by its name.
+func qualified(sql, schema string) string {
+	var b strings.Builder
+	last := byte(0)
+	for i := 0; i < len(sql); {
+		c := sql[i]
+		switch {
+		case c == '\'' || c == '"':
+			// Closed by the next quote not doubled.
+			j := i + 1
+			for j < len(sql) && (sql[j] != c || j+1 < len(sql) && sql[j+1] == c) {
+				if sql[j] == c {
+					j++
+				}
+				j++
+			}
+			j = min(j+1, len(sql))
+			b.WriteString(sql[i:j])
+			i, last = j, c
+		case c == '_' || 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || c >= utf8.RuneSelf:
+			j := i + 1
+			for j < len(sql) && (sql[j] == '_' || sql[j] == '$' || 'a' <= sql[j] && sql[j] <= 'z' || 'A' <= sql[j] && sql[j] <= 'Z' ||
+				'0' <= sql[j] && sql[j] <= '9' || sql[j] >= utf8.RuneSelf) {
+				j++
+			}
+			name := sql[i:j]
+			if strings.HasPrefix(name, "rbac_") && last != '.' && !strings.HasPrefix(strings.TrimLeft(sql[j:], " \t\r\n"), ".") {
+				b.WriteString(schema)
+				b.WriteByte('.')
+			}
+			b.WriteString(name)
+			i, last = j, name[len(name)-1]
+		default:
+			b.WriteByte(c)
+			if c != ' ' && c != '\t' && c != '\r' && c != '\n' {
+				last = c
+			}
+			i++
+		}
+	}
+	return b.String()
 }
 
 // byType is SQL selecting cols of the grants g for which where holds whose scope is of one of the
@@ -2147,7 +2223,7 @@ func filterCounted(arg func(int) string, custom, alone bool) string {
 // the form. Grants the condition doesn't count, as of roles that don't give the permission, or a
 // broad principal's that give nothing, counted would trade an index that finds the few rows its
 // grants reach for a read of every row of the tenant.
-func (a *Authorizer) grantCounts(ctx context.Context, custom, alone, container, more bool, args []any) (resources, containers int, past pastBound, err error) {
+func (a *Authorizer) grantCounts(ctx context.Context, custom, alone, container, more bool, args []any) (resources, containers int, past pastBound, schema string, err error) {
 	// The arguments the count reads, numbered from $1 as it first reads each.
 	var read []any
 	at := map[int]int{}
@@ -2189,12 +2265,18 @@ func (a *Authorizer) grantCounts(ctx context.Context, custom, alone, container, 
 		if !container {
 			onResources = count("ARRAY["+arg(9)+"::text]", maxOverlap+1, past)
 		}
+		// With the schema whose rbac_grants it counts, which Filter's condition names (Filter), but as of
+		// a time, where it names none.
+		schemaColumn := ""
+		if a.history == "" {
+			schemaColumn = ", " + packageNamespaceSQL
+		}
 		// The containers' and the tenant's are of the types Filter reads denies on by each key (16).
-		query := fmt.Sprintf(`SELECT %s, %s`, onResources, count(arg(16), max(maxOverlap, maxContainerOverlap)+1, past))
+		query := fmt.Sprintf(`SELECT %s, %s%s`, onResources, count(arg(16), max(maxOverlap, maxContainerOverlap)+1, past), schemaColumn)
 		if past == pastCapped {
 			// The containers' are read only where the first found no key holding more.
-			query = fmt.Sprintf(`SELECT r, CASE WHEN r < 0 THEN -1 ELSE %s END FROM (SELECT %s AS r OFFSET 0) x`,
-				count(arg(16), max(maxOverlap, maxContainerOverlap)+1, past), onResources)
+			query = fmt.Sprintf(`SELECT r, CASE WHEN r < 0 THEN -1 ELSE %s END%s FROM (SELECT %s AS r OFFSET 0) x`,
+				count(arg(16), max(maxOverlap, maxContainerOverlap)+1, past), schemaColumn, onResources)
 		}
 		// Without JIT: planned for its arguments, each count reads built-in roles a role at a time for
 		// each key and type, costed as a seek for every role giving the permission, so beside a catalog
@@ -2203,17 +2285,33 @@ func (a *Authorizer) grantCounts(ctx context.Context, custom, alone, container, 
 		if a.history != "" {
 			return a.queryRowIndexed(ctx, a.db, query, read...).Scan(&resources, &containers)
 		}
+		var named []byte
 		rows, err := a.plannedQuery(ctx, a.db, a.unjitted(), query, read...)
-		return firstRow{rows: rows, err: err}.Scan(&resources, &containers)
+		if err := (firstRow{rows: rows, err: err}).Scan(&resources, &containers, &named); err != nil {
+			return err
+		}
+		if named == nil {
+			return fmt.Errorf("%w: the search_path finds rbac_grants in no schema but the session's temporary one", ErrInvalid)
+		}
+		schema = string(named)
+		return nil
 	}
 	if !more {
 		if err = counts(pastCapped); err != nil || resources >= 0 && containers >= 0 {
-			return resources, containers, pastCustomByScope, err
+			return resources, containers, pastCustomByScope, schema, err
 		}
 	}
 	err = counts(pastByRole)
-	return resources, containers, pastByRole, err
+	return resources, containers, pastByRole, schema, err
 }
+
+// packageNamespaceSQL is SQL for the name, in UTF-8, of the schema whose rbac_grants a statement
+// reads by its search_path, or NULL where that is the session's temporary schema, as
+// packageSchema refuses it.
+const packageNamespaceSQL = `(SELECT pg_catalog.convert_to(n.nspname::pg_catalog.text, 'UTF8')
+	FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace
+	WHERE c.oid OPERATOR(pg_catalog.=) pg_catalog.to_regclass('rbac_grants'::pg_catalog.text)::pg_catalog.oid
+	  AND n.oid OPERATOR(pg_catalog.<>) pg_catalog.pg_my_temp_schema())`
 
 // holding is a grant as a check reads it from the key index: whether it has a condition, not
 // the condition, which conditionsOf reads when a check needs it.
