@@ -709,13 +709,25 @@ func TestHistorysPrunesAreReadWhateverTheSearchPathHolds(t *testing.T) {
 	h := setup(t)
 	ctx := t.Context()
 	through := interleaved(t, h)
-	first, _, err := h.authz.History(ctx, rbac.Cursor{}, 1)
-	if err != nil || len(first) != 1 {
-		t.Fatalf("History = %d records, %v", len(first), err)
-	}
-	_, behind, err := h.authz.History(ctx, rbac.Cursor{}, 1)
-	if err != nil {
-		t.Fatal(err)
+	// History holds its records back while any transaction in the cluster runs, as another test's,
+	// so it is read until the first is there, within a bound, as drain reads.
+	wait, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	var behind rbac.Cursor
+	for {
+		first, next, err := h.authz.History(wait, rbac.Cursor{}, 1)
+		if err != nil {
+			t.Fatalf("History: %v", err)
+		}
+		if len(first) == 1 {
+			behind = next
+			break
+		}
+		select {
+		case <-wait.Done():
+			t.Fatalf("History = %d records after %v", len(first), wait.Err())
+		case <-time.After(10 * time.Millisecond):
+		}
 	}
 	early := dbNow(t, h)
 	paths := overloaded(t, h, nullArrows)
