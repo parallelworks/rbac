@@ -3282,10 +3282,12 @@ func (a *Authorizer) Members(ctx context.Context, tenant, group string) (_ []Mem
 	// ended, are looked up each by its key (inTenant): looking each up so, a group of 20,000 read
 	// 80,000 pages of memberships that fill 900. As of a time each is looked up by its key alone, as
 	// joined to the members there by history's statistics, a plan can read every membership in the
-	// tenant again for each (standingSQL).
+	// tenant again for each (standingSQL). Each argument names its type, as insideWith's do: an
+	// untyped NULL had an overload of text a schema on the search_path holds list members whose
+	// memberships ended.
 	in := inTenant("m.principal", "$3")
 	if a.history == "" {
-		in = `m.principal IN (SELECT principal COLLATE "C" FROM rbac_group_members($1, ARRAY[$2::text], $3, NULL, true)) OR ` + in
+		in = `m.principal IN (SELECT principal COLLATE "C" FROM rbac_group_members($1::text, ARRAY[$2::text], $3::timestamptz, NULL::text[], true)) OR ` + in
 	}
 	rows, err := a.queryIndexed(ctx, a.db, `SELECT `+memberColumns+` FROM rbac_members m
 		WHERE tenant = $1 AND group_id = $2 AND (expires_at IS NULL OR expires_at > $3)

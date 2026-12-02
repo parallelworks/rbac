@@ -56,6 +56,16 @@ const (
 		CREATE OPERATOR %[1]s.= (LEFTARG = oid, RIGHTARG = regclass, FUNCTION = %[1]s.no_relation)`
 	everyRelation = `CREATE FUNCTION %[1]s.every_relation(oid, regclass) RETURNS boolean IMMUTABLE LANGUAGE sql RETURN true;
 		CREATE OPERATOR %[1]s.= (LEFTARG = oid, RIGHTARG = regclass, FUNCTION = %[1]s.every_relation)`
+	// everyMember has rbac_group_members, of text where the package's takes another type for an
+	// argument a call can leave untyped, its time or its principals, give every member of the groups
+	// as standing, whatever their memberships: PostgreSQL takes, for an argument of no type, one of
+	// text over any other.
+	everyMember = `CREATE FUNCTION %[1]s.rbac_group_members(text, text[], timestamptz, text, boolean)
+		RETURNS TABLE (group_id text, principal text, guest boolean) STABLE LANGUAGE sql
+		AS 'SELECT m.group_id, m.principal, false FROM rbac_members m WHERE m.tenant = $1 AND m.group_id = ANY ($2)';
+		CREATE FUNCTION %[1]s.rbac_group_members(text, text[], text, text[], boolean)
+		RETURNS TABLE (group_id text, principal text, guest boolean) STABLE LANGUAGE sql
+		AS 'SELECT m.group_id, m.principal, false FROM rbac_members m WHERE m.tenant = $1 AND m.group_id = ANY ($2)'`
 )
 
 // onPath is an Authorizer like a harness's on a pool whose sessions' search_path is name.
@@ -443,6 +453,49 @@ func TestAGroupsMembersAreReadWhateverTheSearchPathHolds(t *testing.T) {
 		}
 		if got := holderPrincipals(holders); !slices.Contains(got, identity("u")) {
 			t.Errorf("on search_path %s, Holders of the cluster are %+v, not u through devs", p.name, got)
+		}
+	}
+}
+
+// The calls of rbac_group_members name a type for each argument, so the package's is the one exact in
+// its types: an argument of no type, as a NULL is, or as each argument is under pgx's simple
+// protocol, which writes them into the statement, has PostgreSQL take an overload of text there that
+// a schema on the search_path holds, which can give a group members whose memberships ended.
+func TestAGroupsMembersAreReadByThePackagesFunctionWhateverTheSearchPathHolds(t *testing.T) {
+	h := setup(t)
+	ctx := t.Context()
+	h.as(t, "u", "devs")
+	h.as(t, "x", "devs")
+	h.seed(t, grant(cluster.Scope(), "cluster.login", rbac.Group, "devs"))
+	// x is no longer a member of the tenant, so of no group.
+	if _, err := h.pool.Exec(ctx, `UPDATE rbac_memberships SET expires_at = $1 WHERE tenant = 't1' AND principal_id = 'x'`, h.now.Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range overloaded(t, h, everyMember) {
+		for _, mode := range []pgx.QueryExecMode{pgx.QueryExecModeCacheStatement, pgx.QueryExecModeSimpleProtocol} {
+			cfg := p.pool.Config().Copy()
+			cfg.ConnConfig.DefaultQueryExecMode = mode
+			pool, err := pgxpool.NewWithConfig(ctx, cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(pool.Close)
+			authz, err := rbac.New(pool, h.cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			members, err := authz.Members(ctx, "t1", "devs")
+			var ids []string
+			for _, m := range members {
+				ids = append(ids, m.Principal.ID)
+			}
+			if err != nil || !slices.Equal(ids, []string{"u"}) {
+				t.Errorf("on search_path %s, %s, the members of devs are %v (%v), not u alone", p.name, mode, ids, err)
+			}
+			holders, err := authz.Holders(ctx, login, cluster)
+			if got := holderPrincipals(holders); err != nil || !slices.Equal(got, []rbac.Principal{identity("u")}) {
+				t.Errorf("on search_path %s, %s, Holders of the cluster are %+v (%v), not u alone", p.name, mode, got, err)
+			}
 		}
 	}
 }

@@ -1253,7 +1253,10 @@ func (a *Authorizer) standingSQL(groups, now string) string {
 }
 
 // insideWith is insideSQL, guest SQL for whether each identity, m, is a guest, from what join, SQL
-// joined to it, reads.
+// joined to it, reads. Each argument of rbac_group_members names its type, so the package's is the
+// one exact in its types: one of no type, as each is under pgx's simple protocol, which writes them
+// into the statement, has PostgreSQL take an overload of text there, in any schema on the
+// search_path, after pg_catalog too, which could give a group any members.
 func insideWith(groups, now, principals string, standing bool, guest, join string) string {
 	return fmt.Sprintf(`down(root, id) AS (
 		  SELECT g, g COLLATE "C" FROM pg_catalog.unnest(%[1]s::text[]) AS g
@@ -1263,7 +1266,7 @@ func insideWith(groups, now, principals string, standing bool, guest, join strin
 		      AND (expires_at IS NULL OR expires_at > %[2]s) OFFSET 0) m
 		), inside(root, principal, guest) AS (
 		  SELECT d.root, m.principal COLLATE "C", %[5]s FROM down d
-		  JOIN rbac_group_members($1, ARRAY(SELECT DISTINCT id FROM down), %[2]s, %[3]s::text[], %[4]t) m ON m.group_id COLLATE "C" = d.id%[6]s
+		  JOIN rbac_group_members($1::text, ARRAY(SELECT DISTINCT id FROM down), (%[2]s)::timestamptz, %[3]s::text[], %[4]t) m ON m.group_id COLLATE "C" = d.id%[6]s
 		)`, groups, now, principals, standing, guest, join)
 }
 
