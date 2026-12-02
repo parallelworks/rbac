@@ -150,18 +150,27 @@ tenant and keys byte for byte, as `Authorize` does, whatever the columns' collat
 which their indexes still serve. It runs by the host session's search_path, and names pg_catalog's
 operators of arrays and functions, as `OPERATOR(pg_catalog.&&)`, so none a schema on that path
 holds is taken in their place, as PostgreSQL would take one exact in its types, `&&(text[], text[])`,
-over pg_catalog's of any array, wherever the path names that schema, and keep every row: a schema
-named before pg_catalog can still take the place of the operators it leaves to the path, of the very
-types pg_catalog defines them for, as `=` of text, as it can in every statement of the session, so
-name none that another role may create in there ([History](#history), step 5). For a row whose
-tenant or label column is NULL, the condition can be NULL rather than false, as SQL compares
-NULL: a `WHERE` clause leaves the row out all the same, but a query that selects the condition as
-a column reads it through `coalesce(..., false)` or `IS TRUE`. The subject's grants are matched
-through the path's index, whose cost for each row it finds grows with their number. Past a few on
-resources of the listed type, or past 128 on containers and the tenant, as one holding a grant on
-everything it created does, each of a row's keys is looked up among them instead, so a row costs a
-few lookups however many it holds; no index serves that, so the query then reads every row of
-the tenant its other conditions keep.
+over pg_catalog's of any array, wherever the path names that schema, and keep every row. So it
+compares the tenant column, and each row's own key, by `OPERATOR(pg_catalog.=)` too: the tenant
+column can be of another type than text, and for some, as `varchar` or a domain over text,
+pg_catalog has no `=` exact in the type, so one of it a schema on the path holds would be taken,
+run in the host's query as its role, and could keep no row. pg_catalog's reaches text's through the
+column's cast to it, which an index on a `varchar` or domain column serves as before; one of
+`char(n)`, `name` or `uuid` is compared by its own type's `=`, which pg_catalog defines. A type an
+extension compares otherwise, as case-insensitive text, is compared as text, by its cast, which an
+index of its own operator class doesn't serve: index such a tenant as text. The path is a `text[]`,
+or a domain over it: an array of another element type, as `varchar[]`, has no overlap with the
+grants'. A schema named before pg_catalog can still take the place of the operators it leaves to
+the path, of the very types pg_catalog defines them for, as `=` of text, as it can in every
+statement of the session, so name none that another role may create in there
+([History](#history), step 5). For a row whose tenant or label column is NULL, the condition can be
+NULL rather than false, as SQL compares NULL: a `WHERE` clause leaves the row out all the same, but
+a query that selects the condition as a column reads it through `coalesce(..., false)` or `IS
+TRUE`. The subject's grants are matched through the path's index, whose cost for each row it finds
+grows with their number. Past a few on resources of the listed type, or past 128 on containers and
+the tenant, as one holding a grant on everything it created does, each of a row's keys is looked up
+among them instead, so a row costs a few lookups however many it holds; no index serves that, so the
+query then reads every row of the tenant its other conditions keep.
 Denies, on resources and containers alike, are looked up so whatever their number, and of those
 naming the subject or its groups only theirs are read; denies naming the public or the tenant's
 members are read by type while the listed types hold few denies, or as of a time while history holds
@@ -1357,11 +1366,13 @@ have the server load a library or run a program of its choosing; and:
    the host's. One named after pg_catalog, as an extensions' schema often is, takes none of the
    package's: PostgreSQL takes an operator or function exact in its types over pg_catalog's of any
    array or element wherever the path names it, so the package's statements and `Filter`'s condition
-   name pg_catalog's for every function and every operator of arrays, and `rbac_group_members` does
-   from `0035_pinned_member_reads`; they call the package's own functions with a type named for each
-   argument the function doesn't take as text, as PostgreSQL takes, for an argument of no type, an
-   overload of text there over the package's; the operators they leave unnamed pg_catalog defines of
-   the very types they compare, and an oid is compared with an oid, not a `regclass`, which
+   name pg_catalog's for every function and every operator of arrays, of a host's column and of JSON
+   by a key written as a literal, as `OPERATOR(pg_catalog.->>) 'before'` (pg_catalog's take a text
+   key, so one of JSON on both sides would be exact for a key of no type), and `rbac_group_members`
+   does from `0035_pinned_member_reads`; they call the package's own functions with a type named for
+   each argument the function doesn't take as text, as PostgreSQL takes, for an argument of no type,
+   an overload of text there over the package's; the operators they leave unnamed pg_catalog defines
+   of the very types they compare, and an oid is compared with an oid, not a `regclass`, which
    pg_catalog compares only through a cast. `Migrate` runs with the package's schema alone on its
    path, and from `0035_pinned_member_reads`, `rbac_as_of_views`, which the administrator runs by
    hand to make `AsOf`'s views again, names pg_catalog's operators and functions, and casts what it
