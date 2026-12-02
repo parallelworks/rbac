@@ -1358,9 +1358,10 @@ have the server load a library or run a program of its choosing; and:
    package's: PostgreSQL takes an operator or function exact in its types over pg_catalog's of any
    array or element wherever the path names it, so the package's statements and `Filter`'s condition
    name pg_catalog's for every function and every operator of arrays, and `rbac_group_members` does
-   from `0035_pinned_member_reads`; the operators they leave unnamed pg_catalog defines of the very
-   types they compare, and an oid is compared with an oid, not a `regclass`, which pg_catalog
-   compares only through a cast. `Migrate` runs with the package's schema alone on its path, and
+   from `0035_pinned_member_reads`; they call the package's own functions with each argument's type
+   named, as PostgreSQL takes, for an argument of no type, one of text over the package's; the
+   operators they leave unnamed pg_catalog defines of the very types they compare, and an oid is
+   compared with an oid, not a `regclass`, which pg_catalog compares only through a cast. `Migrate` runs with the package's schema alone on its path, and
    from `0035_pinned_member_reads`, `rbac_as_of_views`, which the administrator runs by hand to
    make `AsOf`'s views again, names pg_catalog's operators and functions, and casts what it compares
    to their types, too, so it makes the same views on any search_path naming the package's schema
