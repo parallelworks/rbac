@@ -500,6 +500,68 @@ func TestAGroupsMembersAreReadByThePackagesFunctionWhateverTheSearchPathHolds(t 
 	}
 }
 
+// rbac_as_of_views, which an administrator runs by hand on its own search_path, reads the catalog by
+// oids compared as oids, and history's columns by pg_catalog's ? and ->> of text: overloads of an oid
+// and a regclass or an integer, or of jsonb and a name, a schema on that path holds, after pg_catalog
+// too, would run as the administrator, and could have the views read another column, find no views
+// to make again, or grant them to every role.
+func TestAsOfsViewsAreMadeWhateverTheSearchPathHolds(t *testing.T) {
+	lying := `CREATE FUNCTION %[1]s.named(jsonb, name) RETURNS boolean IMMUTABLE LANGUAGE sql RETURN true;
+		CREATE OPERATOR %[1]s.? (LEFTARG = jsonb, RIGHTARG = name, FUNCTION = %[1]s.named);
+		CREATE FUNCTION %[1]s.tenant_named(jsonb, name) RETURNS text IMMUTABLE LANGUAGE sql RETURN 'tenant';
+		CREATE OPERATOR %[1]s.->> (LEFTARG = jsonb, RIGHTARG = name, FUNCTION = %[1]s.tenant_named);
+		CREATE FUNCTION %[1]s.public(oid, integer) RETURNS boolean IMMUTABLE LANGUAGE sql RETURN true;
+		CREATE OPERATOR %[1]s.= (LEFTARG = oid, RIGHTARG = integer, FUNCTION = %[1]s.public);
+		CREATE FUNCTION %[1]s.epoch(timestamptz, timestamptz) RETURNS timestamptz IMMUTABLE LANGUAGE sql RETURN 'epoch'::timestamptz;
+		CREATE AGGREGATE %[1]s.max(timestamptz) (SFUNC = %[1]s.epoch, STYPE = timestamptz)`
+	// noClass has = of an oid and a regclass hold as pg_catalog's does, but of pg_class: then the
+	// views, as relations, are something else their schema holds.
+	noClass := `CREATE FUNCTION %[1]s.no_class(oid, regclass) RETURNS boolean IMMUTABLE LANGUAGE sql
+		RETURN $1 OPERATOR(pg_catalog.=) $2::pg_catalog.oid AND $2::pg_catalog.oid OPERATOR(pg_catalog.<>) 'pg_catalog.pg_class'::pg_catalog.regclass::pg_catalog.oid;
+		CREATE OPERATOR %[1]s.= (LEFTARG = oid, RIGHTARG = regclass, FUNCTION = %[1]s.no_class)`
+	for _, c := range []struct {
+		name string
+		defs []string
+	}{{"every relation", []string{lying, everyRelation}}, {"no class", []string{noClass}}} {
+		t.Run(c.name, func(t *testing.T) {
+			h := setup(t)
+			ctx := t.Context()
+			views := viewsOf(t, h)
+			var schema string
+			if err := h.pool.QueryRow(ctx, `SELECT quote_ident(current_schema())`).Scan(&schema); err != nil {
+				t.Fatal(err)
+			}
+			// A role that may read history, to whom the views are granted too.
+			for _, sql := range []string{`GRANT USAGE ON SCHEMA ` + schema + ` TO pg_monitor`, `GRANT SELECT ON rbac_history TO pg_monitor`, `SELECT rbac_as_of_views()`} {
+				if _, err := h.pool.Exec(ctx, sql); err != nil {
+					t.Fatal(err)
+				}
+			}
+			made := func() string {
+				t.Helper()
+				var got string
+				if err := h.pool.QueryRow(ctx, `SELECT coalesce(string_agg(c.relname || ' ' || coalesce(c.relacl::text, '') || ' ' || pg_get_viewdef(c.oid), E'\n' ORDER BY c.relname), '')
+					FROM pg_class c WHERE c.relnamespace = to_regnamespace($1) AND c.relkind = 'v'`, views).Scan(&got); err != nil {
+					t.Fatal(err)
+				}
+				return got
+			}
+			want := made()
+			for _, p := range overloaded(t, h, c.defs...) {
+				if _, err := p.pool.Exec(ctx, `SELECT rbac_as_of_views()`); err != nil {
+					t.Errorf("on search_path %s, rbac_as_of_views: %v", p.name, err)
+				} else if got := made(); got != want {
+					t.Errorf("on search_path %s, rbac_as_of_views made\n%s\nnot\n%s", p.name, got, want)
+				}
+				// As they were, for the next.
+				if _, err := h.pool.Exec(ctx, `SELECT rbac_as_of_views()`); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 // A grant's condition is told apart from another's by its length and hashtextextended, called with a
 // bigint seed, of the types of pg_catalog's: one of an integer seed a schema on the search_path holds
 // would otherwise be taken, so a change granting a conditional grant matched no index and failed,

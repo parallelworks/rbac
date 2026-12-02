@@ -2261,7 +2261,7 @@ func TestASuperusersMigrationAsItselfIsGivenBackAsTheReadmeSays(t *testing.T) {
 		if strings.Contains(sqls[name], "CREATE FUNCTION rbac_changes_grants(") {
 			grantsDenied = name
 		}
-		if name > made && strings.Contains(sqls[name], "rbac_as_of_views") {
+		if name > made && strings.Contains(sqls[name], "SELECT rbac_as_of_views()") {
 			remade = name
 		}
 	}
