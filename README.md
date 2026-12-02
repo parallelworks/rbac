@@ -147,7 +147,12 @@ where that is past the database's clock, where a check is refused (Expiry), and 
 column keeps no row once that is as late as the first time after `Filter` read the holding that the
 subject's membership, or its last path to one of its groups, ended. It compares the
 tenant and keys byte for byte, as `Authorize` does, whatever the columns' collation, in
-which their indexes still serve. It runs by the host session's search_path, and names pg_catalog's
+which their indexes still serve. It names the package's tables and its function `rbac_tenant_keys`
+by the package's schema, the one whose tables `Filter`'s own statements read, so the session running
+the host's query needn't name that schema, and a table or function of the same name in a schema it
+names first isn't read in their place: an empty `rbac_denies` there kept a resource a deny on it
+denied. One built within `AsOf`'s read names them by the read's search_path, whose views stand in for
+the tables, so it reads the time. It runs by the host session's search_path, and names pg_catalog's
 operators of arrays and functions, as `OPERATOR(pg_catalog.&&)`, so none a schema on that path
 holds is taken in their place, as PostgreSQL would take one exact in its types, `&&(text[], text[])`,
 over pg_catalog's of any array, wherever the path names that schema, and keep every row. So it
@@ -1363,13 +1368,14 @@ have the server load a library or run a program of its choosing; and:
    application's role or of a session running `Filter`'s condition: pg_catalog is searched first
    unless the path names it, and where it names another schema first, an operator or function made
    there of the types pg_catalog's takes is taken in its place, in the package's statements as in
-   the host's. One named after pg_catalog, as an extensions' schema often is, takes none of the
-   package's: PostgreSQL takes an operator or function exact in its types over pg_catalog's of any
-   array or element wherever the path names it, so the package's statements and `Filter`'s condition
-   name pg_catalog's for every function and every operator of arrays, of a host's column and of JSON
-   by a key written as a literal, as `OPERATOR(pg_catalog.->>) 'before'` (pg_catalog's take a text
-   key, so one of JSON on both sides would be exact for a key of no type), and `rbac_group_members`
-   does from `0035_pinned_member_reads`; they call the package's own functions with a type named for
+   the host's. One named after pg_catalog, as an extensions' schema often is, takes none of
+   pg_catalog's in the package's statements: PostgreSQL takes an operator or function exact in its
+   types over pg_catalog's of any array or element wherever the path names it, so the package's
+   statements and `Filter`'s condition name pg_catalog's for every function and every operator of
+   arrays, of a host's column and of JSON by a key written as a literal, as
+   `OPERATOR(pg_catalog.->>) 'before'` (pg_catalog's take a text key, so one of JSON on both sides
+   would be exact for a key of no type), and `rbac_group_members` does from
+   `0035_pinned_member_reads`; they call the package's own functions with a type named for
    each argument the function doesn't take as text, as PostgreSQL takes, for an argument of no type,
    an overload of text there over the package's; the operators they leave unnamed pg_catalog defines
    of the very types they compare, and an oid is compared with an oid, not a `regclass`, which
@@ -1377,7 +1383,17 @@ have the server load a library or run a program of its choosing; and:
    path, and from `0036_pinned_view_arrow`, `rbac_as_of_views`, which the administrator runs by
    hand to make `AsOf`'s views again, names pg_catalog's operators and functions, and casts what it
    compares to their types, too, so it makes the same views on any search_path naming the package's
-   schema first and, as above, no schema before pg_catalog that another role may create in.
+   schema first and, as above, no schema before pg_catalog that another role may create in. The
+   package's own tables and functions, though, its statements find by the path, so `AsOf`'s views
+   can stand in for the tables: every session they run on, the application's pool, a host's
+   transaction given to `WithTx` and any DB given to `New`, names the package's schema first, as its
+   current one (step 4), before any schema another role may create in, after pg_catalog too. One
+   named before it holding a table or function named as one of the package's has it read in its
+   place, in checks, lists and changes alike: an empty `rbac_denies` there lifts every deny, so
+   `Authorize` allows what one denies; `History` and `Export`, which name history by the current
+   schema, read a schema named first, as step 4 says. `Filter`'s condition, which runs in a session
+   of the host's, names them by the package's schema instead ([Lists](#lists)), so that session
+   needs only this step's rule for schemas before pg_catalog.
 
 A role that may create temporary tables, as every role may unless `TEMPORARY` is revoked from
 `PUBLIC`, reads its session's own tables and types before any schema's of the same name until it

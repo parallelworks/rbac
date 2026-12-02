@@ -1388,7 +1388,19 @@ flowchart LR
   `=(varchar, text)`, kept a row a deny on it denied. pg_catalog's `=` reaches text's through the
   column's cast, which an index on the column serves as before. It leaves to the path only those
   pg_catalog defines of the very types they compare, as `=` of text, which it finds in pg_catalog
-  first unless the path names another schema before it (Database roles). It keeps only the rows
+  first unless the path names another schema before it (Database roles). The package's tables and
+  `rbac_tenant_keys` it names by the schema whose `rbac_grants` its own count read
+  (`packageNamespaceSQL`, `qualified`), not by the host session's path, which can name another
+  schema first: an empty `rbac_denies` there kept a resource a deny denied, as did a
+  `rbac_tenant_keys` giving no key, a `rbac_grants` kept what it granted, and a `rbac_memberships`
+  what a suspended subject's grants give. A qualified name is the same table or function, so plans
+  are unchanged, the GIN indexes of denies, which `rbac_tenant_keys` is matched by, too. One built in
+  `AsOf`'s read names them by the path still: the read's names the views' schema first, holding a
+  view of every table the condition reads, and then the session's, whose current schema `AsOf`
+  requires be the package's, as it finds its views beside it, so no other schema stands in there;
+  named by the views' schema, one run once the read returned read the views without its settings and
+  failed, where its guard keeps no row, and named by the package's it read the tables as they are
+  now. It keeps only the rows
   whose own key is of the listed type, as a grant on a container reaches every row under it, of any
   type, so one table can hold several.
   The planner has no statistics of a path's first key and counts a test of it alone as keeping one
@@ -2296,7 +2308,13 @@ for, as `=` of text, stay unqualified: an overload of those types in a schema na
 pg_catalog is never taken, and one named before pg_catalog takes the place of pg_catalog's in every
 statement of the session, the host's own too, which no naming in the package's statements could
 keep from the host's; so the application's search_path, and that of any session running `Filter`'s
-condition, names no schema before pg_catalog that another role may create in.
+condition, names no schema before pg_catalog that another role may create in. The package's own
+tables and functions, which `AsOf`'s views stand in for by the path, every statement the package
+sends finds by it, so each session one runs in, the application's pool and a host's transaction or DB
+the package is given, names the package's schema first (README, step 5): a table of a package's
+name in a schema named before it, after pg_catalog too, is read in its place, where an empty
+`rbac_denies` lifted every deny. `Filter`'s condition alone runs in a session of the host's, whose
+path the package doesn't set, so it names them by the package's schema (Filter).
 
 ## Bounds
 

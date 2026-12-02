@@ -1226,7 +1226,12 @@ func (s typeSet) within(of typeSet) bool {
 
 // New checks the configuration and returns an Authorizer that runs its queries on db: safe for
 // concurrent use on a pool, and on a pgx.Tx or a *pgx.Conn for one goroutine at a time
-// (Authorizer).
+// (Authorizer). Its statements find the package's tables and functions by the search_path of db's
+// sessions, as AsOf's views stand in for the tables so, and so that path names the package's schema
+// first, before any schema another role may create in, after pg_catalog too: a table or function
+// named as one of the package's in a schema named before it is read in its place, as an empty
+// rbac_denies there lifting every deny, so Authorize allowed what one denied. Filter's condition
+// alone names them by schema (README, History, step 5).
 func New(db DB, cfg Config) (*Authorizer, error) {
 	if db == nil {
 		return nil, errors.New("rbac: nil DB")
@@ -1402,6 +1407,10 @@ func vocabulary(declared []Permission, given map[Permission]bool, roleTypes map[
 // The Authorizer it returns runs every call on tx, one connection, so it is for one goroutine at a
 // time, as tx is: calls on it from several at once aren't supported, and pgx may fail, race or
 // panic. A hook may call back into it, one call at a time, as from the call that asks it.
+//
+// Its statements find the package's tables by tx's search_path, which so names the package's schema
+// first, before any schema another role may create in, as New's DB's does (New): a table named as
+// one of the package's in a schema named before it, as an empty rbac_denies, is read in its place.
 func (a *Authorizer) WithTx(tx pgx.Tx) *Authorizer {
 	// One AsOf gave reads its own transaction, whose views are the past: on another, it would read
 	// the tables as they are now.

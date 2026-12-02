@@ -139,6 +139,16 @@ func historyTableNamed(named string) string {
 	if !strings.ContainsFunc(named, func(r rune) bool { return r >= utf8.RuneSelf || r == '\\' }) {
 		return historyTable(named)
 	}
+	return schemaNamed(named) + ".rbac_history"
+}
+
+// schemaNamed is a schema named in UTF-8, as packageSchema returns it, as an identifier written in
+// ASCII alone, as historyTableNamed writes it, so it names the schema whatever client_encoding a
+// statement is parsed in.
+func schemaNamed(named string) string {
+	if !strings.ContainsFunc(named, func(r rune) bool { return r >= utf8.RuneSelf || r == '\\' }) {
+		return pgx.Identifier{named}.Sanitize()
+	}
 	var b strings.Builder
 	b.WriteString(`U&"`)
 	for _, r := range strings.ReplaceAll(named, "\x00", "") {
@@ -153,7 +163,7 @@ func historyTableNamed(named string) string {
 			fmt.Fprintf(&b, `\+%06X`, r)
 		}
 	}
-	b.WriteString(`".rbac_history`)
+	b.WriteString(`"`)
 	return b.String()
 }
 
