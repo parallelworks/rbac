@@ -1377,10 +1377,16 @@ flowchart LR
   the subject's keys among them, which would then match none of the denies naming it. Nor, but for
   one built in `AsOf`'s read, where `AsOf`'s settings stand in the transaction (`rbac.as_of`), as
   history's views then stand in for the tables; and one built there keeps none but in a read of the
-  same time, of its own installation's views, by their schema's oid, as the current schema, and on
-  its own cluster (`rbac.as_of_cluster`): it names the tables by the read's path, so in another
-  installation's read at the same time it read the other's views, and kept what the other's grants
-  gave, and the views read every cluster's records, as another cluster's schema can have the oid.
+  same time of its own installation, the package's schema in one database of one cluster: the views'
+  schema, by oid, as the current schema, the database, by oid (`databaseSQL`), as History's
+  generation reads it, and the cluster (`rbac.as_of_cluster`). It names the tables by the read's
+  path, so in another installation's read at the same time it read the other's views, and kept what
+  the other's grants gave: a schema's oid is unique only within a database, and one made from
+  another as its template copies them all, while every database of a cluster has its system
+  identifier; and the views read every cluster's records, as another cluster's schema can have the
+  oid. Not the timeline, which History's generation reads too: two copies promoted from one primary
+  take the same, and a hot standby, where `AsOf` reads, can read only its last checkpoint's,
+  minutes behind a promotion; a promoted copy's history is the primary's until it was promoted.
   The views read only their read's tenant, where one of another tenant finds nothing of its own.
   Its operators and functions are found by the host
   session's search_path, which can name a schema another role creates in: PostgreSQL takes one
@@ -1607,9 +1613,9 @@ flowchart TB
   carried it, `New` of it, of a DB wrapping it or of a savepoint begun on it, and read the time's rows
   by the present clock, allowing grants and label values revoked since; and a
   `Filter` condition of no time keeps no row there, and one `AsOf`'s read built none but where
-  that read's `rbac.as_of`, `rbac.as_of_cluster` and views' schema stand, as once it returns it
-  would read the tables as they are now by a time past, costing nothing measurable: 2,000 `Authorize`
-  under `WithTx` took 547 to 588 µs each with it, and 562 to 588 µs without.
+  that read's `rbac.as_of`, `rbac.as_of_cluster`, database and views' schema stand, as once it
+  returns it would read the tables as they are now by a time past, costing nothing measurable: 2,000
+  `Authorize` under `WithTx` took 547 to 588 µs each with it, and 562 to 588 µs without.
 - **Rows in one order.** Under its advisory locks, a change holds the rows it may wait for in one
   order of tables, each table's in its own order: eligibilities (by scope, principal and id), denies
   (by scope and id), memberships, places in groups (by group, principal and source), and grants (by

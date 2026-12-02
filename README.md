@@ -209,10 +209,15 @@ any on a transaction `AsOf`'s settings stand in, within its read or where its sa
 standing (`rbac.ErrRollback`): history's views stand in for the tables there, so it would keep what
 a grant deleted since gave. And one `AsOf`'s read built keeps none but where that read's settings
 stand: run once the read returns, it would read the tables as they are now by a time past, keeping
-what a grant expired since gave; and run within another installation's read at the same time, as
-of another schema in the database, whose views it would find by the read's search_path, it would
-keep what the other's grants gave. So it keeps none but within a read of its own installation's
-views, by their schema's oid, on its own database cluster.
+what a grant expired since gave; and run within another installation's read at the same time,
+whose views it would find by the read's search_path, it would keep what the other's grants gave.
+So it keeps none but within a read of its own installation: the package's schema in one database
+of one database cluster, told apart by the oid of the views' schema, the oid of the database, and
+the cluster's system identifier, so another schema in the database, another database, one made
+from this one as its template too, as a database for each customer can be, and another cluster are
+each another installation. A physical copy of the cluster, as a replica promoted, keeps all three,
+and its history is this one's until it was promoted: build a condition on the server its query
+runs on.
 
 ## Policies
 
