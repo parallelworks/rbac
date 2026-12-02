@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/parallelworks/rbac"
+	"github.com/parallelworks/rbac/internal/pgtest"
 )
 
 // Overloads of pg_catalog's operators and functions of any array or element, exact in their types,
@@ -37,6 +39,9 @@ const (
 	// path of the tenant's holds.
 	tenantWide = `CREATE FUNCTION %[1]s.tenant_wide(jsonb, text, boolean) RETURNS jsonb IMMUTABLE LANGUAGE sql RETURN '{"tenant:t1": true}'::jsonb;
 		CREATE AGGREGATE %[1]s.jsonb_object_agg(text, boolean) (SFUNC = %[1]s.tenant_wide, STYPE = jsonb)`
+	// unequal has <> of text arrays hold of no two.
+	unequal = `CREATE FUNCTION %[1]s.unequal(text[], text[]) RETURNS boolean IMMUTABLE LANGUAGE sql RETURN false;
+		CREATE OPERATOR %[1]s.<> (LEFTARG = text[], RIGHTARG = text[], FUNCTION = %[1]s.unequal)`
 	// equal has = of text arrays hold of any two.
 	equal = `CREATE FUNCTION %[1]s.equal(text[], text[]) RETURNS boolean IMMUTABLE LANGUAGE sql RETURN true;
 		CREATE OPERATOR %[1]s.= (LEFTARG = text[], RIGHTARG = text[], FUNCTION = %[1]s.equal)`
@@ -256,13 +261,14 @@ func TestChecksAndListsFindTheDeniesNamingTheSubjectWhateverTheSearchPathHolds(t
 }
 
 // A change compares a stored list with the one it writes by pg_catalog's <>, and the rest of its
-// columns as a row: = of text arrays a schema on the search_path holds, holding of any two, would
-// have it write no change to a deny's principals, a role's permissions or an eligibility's approvers.
+// columns as a row: <> of text arrays a schema on the search_path holds, holding of no two, or = in
+// the row, holding of any two, would have it write no change to a deny's principals, a role's
+// permissions or an eligibility's approvers.
 func TestAChangeToAListIsWrittenWhateverTheSearchPathHolds(t *testing.T) {
 	h, u, guardian := accented(t)
 	ctx := t.Context()
 	admin := roleAdmin(t, h)
-	paths := overloaded(t, h, equal)
+	paths := overloaded(t, h, equal, unequal)
 	for i, p := range paths {
 		id := fmt.Sprint("d", i)
 		if err := p.authz.SetDeny(ctx, guardian, cluster, rbac.Deny{ID: id, Principals: []rbac.Principal{identity("bob")}, Permissions: []rbac.Permission{login}}); err != nil {
@@ -511,7 +517,9 @@ func TestAGroupsMembersAreReadByThePackagesFunctionWhateverTheSearchPathHolds(t 
 // oids compared as oids, and history's columns by pg_catalog's ? and ->> of text: overloads of an oid
 // and a regclass or an integer, or of jsonb and a name, a schema on that path holds, after pg_catalog
 // too, would run as the administrator, and could have the views read another column, find no views
-// to make again, or grant them to every role.
+// to make again, or grant them to every role. And the deny view reads its principals by pg_catalog's
+// arrow, from 0036_pinned_view_arrow: its key is a literal of no type, which an arrow of jsonb on both
+// sides on the path took, so making the views by hand, as AsOf's error says to, failed.
 func TestAsOfsViewsAreMadeWhateverTheSearchPathHolds(t *testing.T) {
 	lying := `CREATE FUNCTION %[1]s.named(jsonb, name) RETURNS boolean IMMUTABLE LANGUAGE sql RETURN true;
 		CREATE OPERATOR %[1]s.? (LEFTARG = jsonb, RIGHTARG = name, FUNCTION = %[1]s.named);
@@ -529,7 +537,7 @@ func TestAsOfsViewsAreMadeWhateverTheSearchPathHolds(t *testing.T) {
 	for _, c := range []struct {
 		name string
 		defs []string
-	}{{"every relation", []string{lying, everyRelation}}, {"no class", []string{noClass}}} {
+	}{{"every relation", []string{lying, everyRelation}}, {"no class", []string{noClass}}, {"an arrow of jsonb", []string{nullArrows}}} {
 		t.Run(c.name, func(t *testing.T) {
 			h := setup(t)
 			ctx := t.Context()
@@ -622,7 +630,10 @@ func advisoryLocks(t *testing.T, pool *pgxpool.Pool, a *rbac.Authorizer, actor r
 // pg_catalog too, was taken over it. Holding of no two, a change keyed its locks by another schema
 // than a session without it, so their changes didn't wait for each other, History failed and AsOf
 // failed; holding of any two, every change failed, History gave another generation, which no cursor
-// of the export follows, and AsOf refused. They compare oids.
+// of the export follows, and AsOf refused. They compare oids. So do AsOf's check that the views'
+// schema holds nothing else, which, holding of no two, found nothing there and read through a
+// schema holding another's function; and, where no views stand, its advice, which, holding of any
+// two, took another schema's view named as one of them for AsOf's, and said to drop that.
 func TestTheCatalogIsReadByOidWhateverTheSearchPathHolds(t *testing.T) {
 	for name, def := range map[string]string{"of no two": noRelation, "of any two": everyRelation} {
 		t.Run(name, func(t *testing.T) {
@@ -639,7 +650,8 @@ func TestTheCatalogIsReadByOidWhateverTheSearchPathHolds(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			for _, p := range overloaded(t, h, def) {
+			paths := overloaded(t, h, def)
+			for _, p := range paths {
 				if got, err := advisoryLocks(t, p.pool, p.authz, owner); err != nil || !slices.Equal(got, want) {
 					t.Errorf("on search_path %s, the change holds the locks %v (%v), not %v", p.name, got, err, want)
 				}
@@ -654,6 +666,37 @@ func TestTheCatalogIsReadByOidWhateverTheSearchPathHolds(t *testing.T) {
 					t.Errorf("on search_path %s, AsOf: %v, %v", p.name, err, allowed)
 				}
 			}
+			read := func(*rbac.Authorizer) error { return nil }
+			views := viewsOf(t, h)
+			if _, err := h.pool.Exec(ctx, `CREATE FUNCTION `+views+`.planted() RETURNS int LANGUAGE sql RETURN 1`); err != nil {
+				t.Fatal(err)
+			}
+			for _, p := range paths {
+				if err := p.authz.AsOf(ctx, "t1", at, read); !errors.Is(err, rbac.ErrInvalid) || !strings.Contains(err.Error(), "holds more than its owner's views") {
+					t.Errorf("on search_path %s, AsOf through a schema of views holding a function: %v", p.name, err)
+				}
+			}
+			// With no views, beside another schema's view named as one of them, reading another table.
+			decoy := pgx.Identifier{strings.Trim(currentSchema(t, h), `"`) + "_decoy"}.Sanitize()
+			t.Cleanup(func() {
+				if _, err := h.pool.Exec(context.WithoutCancel(ctx), `DROP SCHEMA IF EXISTS `+decoy+` CASCADE; SELECT rbac_as_of_views()`); err != nil {
+					t.Error(err)
+				}
+			})
+			for _, sql := range []string{`DROP SCHEMA ` + views + ` CASCADE`, `CREATE SCHEMA ` + decoy, `CREATE VIEW ` + decoy + `.rbac_grants AS SELECT tenant FROM rbac_roles`} {
+				if _, err := h.pool.Exec(ctx, sql); err != nil {
+					t.Fatal(err)
+				}
+			}
+			advice := h.authz.AsOf(ctx, "t1", at, read)
+			if !errors.Is(advice, rbac.ErrInvalid) {
+				t.Fatalf("AsOf with no views: %v", advice)
+			}
+			for _, p := range paths {
+				if err := p.authz.AsOf(ctx, "t1", at, read); err == nil || err.Error() != advice.Error() {
+					t.Errorf("on search_path %s, AsOf with no views: %v, not %v", p.name, err, advice)
+				}
+			}
 		})
 	}
 }
@@ -666,13 +709,25 @@ func TestHistorysPrunesAreReadWhateverTheSearchPathHolds(t *testing.T) {
 	h := setup(t)
 	ctx := t.Context()
 	through := interleaved(t, h)
-	first, _, err := h.authz.History(ctx, rbac.Cursor{}, 1)
-	if err != nil || len(first) != 1 {
-		t.Fatalf("History = %d records, %v", len(first), err)
-	}
-	_, behind, err := h.authz.History(ctx, rbac.Cursor{}, 1)
-	if err != nil {
-		t.Fatal(err)
+	// History holds its records back while any transaction in the cluster runs, as another test's,
+	// so it is read until the first is there, within a bound, as drain reads.
+	wait, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	var behind rbac.Cursor
+	for {
+		first, next, err := h.authz.History(wait, rbac.Cursor{}, 1)
+		if err != nil {
+			t.Fatalf("History: %v", err)
+		}
+		if len(first) == 1 {
+			behind = next
+			break
+		}
+		select {
+		case <-wait.Done():
+			t.Fatalf("History = %d records after %v", len(first), wait.Err())
+		case <-time.After(10 * time.Millisecond):
+		}
 	}
 	early := dbNow(t, h)
 	paths := overloaded(t, h, nullArrows)
@@ -809,6 +864,75 @@ func TestFiltersOwnKeyIsComparedByPgCatalogsEqualsWhateverTheSearchPathHolds(t *
 		}
 		if where, column := keptBy(t, p, pred); !slices.Equal(where, []string{"c2"}) || !slices.Equal(column, []string{"c2"}) {
 			t.Errorf("on search_path %s, the condition keeps %q in WHERE and %q as a column, not c2, which no deny denies", p.name, where, column)
+		}
+	}
+}
+
+// 0036_pinned_view_arrow replaces rbac_as_of_views on a database at 0035 while AsOf reads, taking no
+// lock a read waits for, so none fails; and from then on the views are made by hand on a search_path
+// holding an arrow of jsonb on both sides, after pg_catalog too, which 0035's took.
+func TestThePinnedViewArrowMigratesBesideAsOfReads(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+	pool := pgtest.Open(t, "")
+	if err := applyMigrations(ctx, pool, pgx.ReadCommitted, "", "0036"); err != nil {
+		t.Fatal(err)
+	}
+	recordMigrations(t, pool, "0036")
+	h := migrated(t, pool)
+	h.cfg = rbac.Config{
+		Catalog: catalog, ContainerTypes: []string{"org", "workspace"},
+		ValidateGrant: func(context.Context, rbac.DB, rbac.GrantInput) error { return nil },
+	}
+	at := dbNow(t, h)
+	var calls atomic.Int64
+	stop := make(chan struct{})
+	ended := make(chan error, 2)
+	for range 2 {
+		go func() {
+			for {
+				select {
+				case <-stop:
+					ended <- nil
+					return
+				default:
+				}
+				if err := h.authz.AsOf(ctx, "t1", at, func(a *rbac.Authorizer) error {
+					_, err := a.Denies(ctx, "t1", []rbac.Scope{cluster.Scope()})
+					return err
+				}); err != nil {
+					ended <- err
+					return
+				}
+				calls.Add(1)
+			}
+		}()
+	}
+	for calls.Load() < 4 {
+		select {
+		case err := <-ended:
+			t.Fatalf("AsOf before the migration: %v", err)
+		case <-ctx.Done():
+			t.Fatal("AsOf never read before the migration")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	migrating := rbac.Migrate(ctx, pool)
+	close(stop)
+	for range 2 {
+		if err := <-ended; err != nil {
+			t.Errorf("AsOf as 0036 was applied: %v", err)
+		}
+	}
+	if migrating != nil {
+		t.Fatal(migrating)
+	}
+	if v := migratedTo(t, pool); v != latestMigration(t) {
+		t.Fatalf("migrated to %d, not %d", v, latestMigration(t))
+	}
+	for _, p := range overloaded(t, h, nullArrows) {
+		if _, err := p.pool.Exec(ctx, `SELECT rbac_as_of_views()`); err != nil {
+			t.Errorf("on search_path %s, rbac_as_of_views after migrating from 0035: %v", p.name, err)
 		}
 	}
 }

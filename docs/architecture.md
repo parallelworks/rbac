@@ -2283,7 +2283,11 @@ it didn't wait for each other, History's generation, and `AsOf`'s finding of its
 take a search_path of its own as it makes the views beside the schema first on its caller's, does
 the same from `0035_pinned_member_reads`: it compares oids as oids and an oid with `0::oid`, reads
 history's columns with `OPERATOR(pg_catalog.?)` and `OPERATOR(pg_catalog.->>)` of text, not of a
-`name`, and the views it makes name `pg_catalog.max`. A qualified name is the same operator or
+`name`, and the views it makes name `pg_catalog.max`; and from `0036_pinned_view_arrow` the deny
+view reads a deny's principals by `OPERATOR(pg_catalog.->) 'principals'`, as the key, a literal of
+no type, took a `->` of jsonb on both sides on the path, and making the views by hand failed. Every
+other literal there meets a column of a type pg_catalog defines its operator for, both sides that
+type, as text, `name`, `"char"` and `timestamptz`. A qualified name is the same operator or
 function, so plans and the indexes they use are unchanged. `rbac_group_members` runs its statements by EXECUTE, parsed
 by its caller's path, so from `0035_pinned_member_reads` they name pg_catalog's too, as the
 package's other functions' bodies, parsed as they are made, do. Operators of the very types

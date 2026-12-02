@@ -1374,10 +1374,10 @@ have the server load a library or run a program of its choosing; and:
    an overload of text there over the package's; the operators they leave unnamed pg_catalog defines
    of the very types they compare, and an oid is compared with an oid, not a `regclass`, which
    pg_catalog compares only through a cast. `Migrate` runs with the package's schema alone on its
-   path, and from `0035_pinned_member_reads`, `rbac_as_of_views`, which the administrator runs by
+   path, and from `0036_pinned_view_arrow`, `rbac_as_of_views`, which the administrator runs by
    hand to make `AsOf`'s views again, names pg_catalog's operators and functions, and casts what it
    compares to their types, too, so it makes the same views on any search_path naming the package's
-   schema first.
+   schema first and, as above, no schema before pg_catalog that another role may create in.
 
 A role that may create temporary tables, as every role may unless `TEMPORARY` is revoked from
 `PUBLIC`, reads its session's own tables and types before any schema's of the same name until it
@@ -1815,8 +1815,17 @@ the package's uses foreign data, so none of the roles needs any.
   any schema on it, after pg_catalog too, was taken over them, and could have every check, list and
   change read other members of a group, or none. It replaces `rbac_as_of_views` too, keeping the
   same, so the administrator running it by hand makes the views it would on the package's schema
-  alone, whatever else the search_path names. Code before and after it run beside each other,
-  applied or not; until it is applied the functions read as before.
+  alone, whatever else the search_path names, but for one arrow `0036_pinned_view_arrow` names.
+  Code before and after it run beside each other, applied or not; until it is applied the functions
+  read as before.
+  `0036_pinned_view_arrow` replaces `rbac_as_of_views` again, which keeps its owner, who may execute
+  it and the views it made, and takes no lock on them, so the deny view it makes reads a deny's
+  principals by pg_catalog's `->`: the key is a literal of no type, which takes the other operand's
+  type first, and pg_catalog has no `->` of jsonb on both sides, so one in any schema on the
+  administrator's search_path, after pg_catalog too, was taken, and making the views by hand, as
+  `AsOf`'s error says to, failed, leaving every read as of a time refused. Views made already hold
+  the operator they were made with, so it makes none again, and `Migrate`, whose path names the
+  package's schema alone, made them right before it too.
   Code from before advisory locks were keyed by SHA-256 must not run beside code after it, so a
   rolling upgrade across the two is unsafe: they key every lock apart, so a change by one waits for
   none by the other, and what each checks under its locks can change before it commits, as two
