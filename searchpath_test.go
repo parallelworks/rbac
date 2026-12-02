@@ -39,6 +39,9 @@ const (
 	// path of the tenant's holds.
 	tenantWide = `CREATE FUNCTION %[1]s.tenant_wide(jsonb, text, boolean) RETURNS jsonb IMMUTABLE LANGUAGE sql RETURN '{"tenant:t1": true}'::jsonb;
 		CREATE AGGREGATE %[1]s.jsonb_object_agg(text, boolean) (SFUNC = %[1]s.tenant_wide, STYPE = jsonb)`
+	// unequal has <> of text arrays hold of no two.
+	unequal = `CREATE FUNCTION %[1]s.unequal(text[], text[]) RETURNS boolean IMMUTABLE LANGUAGE sql RETURN false;
+		CREATE OPERATOR %[1]s.<> (LEFTARG = text[], RIGHTARG = text[], FUNCTION = %[1]s.unequal)`
 	// equal has = of text arrays hold of any two.
 	equal = `CREATE FUNCTION %[1]s.equal(text[], text[]) RETURNS boolean IMMUTABLE LANGUAGE sql RETURN true;
 		CREATE OPERATOR %[1]s.= (LEFTARG = text[], RIGHTARG = text[], FUNCTION = %[1]s.equal)`
@@ -258,13 +261,14 @@ func TestChecksAndListsFindTheDeniesNamingTheSubjectWhateverTheSearchPathHolds(t
 }
 
 // A change compares a stored list with the one it writes by pg_catalog's <>, and the rest of its
-// columns as a row: = of text arrays a schema on the search_path holds, holding of any two, would
-// have it write no change to a deny's principals, a role's permissions or an eligibility's approvers.
+// columns as a row: <> of text arrays a schema on the search_path holds, holding of no two, or = in
+// the row, holding of any two, would have it write no change to a deny's principals, a role's
+// permissions or an eligibility's approvers.
 func TestAChangeToAListIsWrittenWhateverTheSearchPathHolds(t *testing.T) {
 	h, u, guardian := accented(t)
 	ctx := t.Context()
 	admin := roleAdmin(t, h)
-	paths := overloaded(t, h, equal)
+	paths := overloaded(t, h, equal, unequal)
 	for i, p := range paths {
 		id := fmt.Sprint("d", i)
 		if err := p.authz.SetDeny(ctx, guardian, cluster, rbac.Deny{ID: id, Principals: []rbac.Principal{identity("bob")}, Permissions: []rbac.Permission{login}}); err != nil {
