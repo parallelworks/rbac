@@ -829,8 +829,10 @@ func TestThePinnedViewArrowMigratesBesideAsOfReads(t *testing.T) {
 	}
 	recordMigrations(t, pool, "0036")
 	h := migrated(t, pool)
-	h.cfg = rbac.Config{Catalog: catalog, ContainerTypes: []string{"org", "workspace"},
-		ValidateGrant: func(context.Context, rbac.DB, rbac.GrantInput) error { return nil }}
+	h.cfg = rbac.Config{
+		Catalog: catalog, ContainerTypes: []string{"org", "workspace"},
+		ValidateGrant: func(context.Context, rbac.DB, rbac.GrantInput) error { return nil },
+	}
 	at := dbNow(t, h)
 	var calls atomic.Int64
 	stop := make(chan struct{})
