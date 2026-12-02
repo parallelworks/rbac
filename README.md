@@ -1359,7 +1359,11 @@ have the server load a library or run a program of its choosing; and:
    array or element wherever the path names it, so the package's statements and `Filter`'s condition
    name pg_catalog's for every function and every operator of arrays, and `rbac_group_members` does
    from `0035_pinned_member_reads`; the operators they leave unnamed pg_catalog defines of the very
-   types they compare.
+   types they compare, and an oid is compared with an oid, not a `regclass`, which pg_catalog
+   compares only through a cast. `Migrate` runs with the package's schema alone on its path, but
+   `rbac_as_of_views`, which the administrator runs by hand to make `AsOf`'s views again, reads
+   the catalog and history's columns by that session's search_path, so run it with the package's
+   schema alone on it (`SET search_path = <schema>`).
 
 A role that may create temporary tables, as every role may unless `TEMPORARY` is revoked from
 `PUBLIC`, reads its session's own tables and types before any schema's of the same name until it
