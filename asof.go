@@ -191,7 +191,7 @@ func historySchema(ctx context.Context, tx pgx.Tx) (string, error) {
 	// another can take the lower id.
 	var ordered bool
 	if err := tx.QueryRow(ctx, `SELECT s.seqcache = 1 FROM pg_catalog.pg_sequence s
-		WHERE s.seqrelid = pg_catalog.pg_get_serial_sequence(pg_catalog.quote_ident($1) || '.rbac_history', 'id')::pg_catalog.regclass`,
+		WHERE s.seqrelid = pg_catalog.pg_get_serial_sequence(pg_catalog.quote_ident($1) || '.rbac_history', 'id')::pg_catalog.regclass::pg_catalog.oid`,
 		schema).Scan(&ordered); err != nil {
 		return "", err
 	}
@@ -223,9 +223,9 @@ func planted(n, here string) string {
 		    WHERE t.relnamespace = ` + here + ` AND t.relname = 'rbac_grants' AND t.relkind IN ('r', 'p'))
 		  OR EXISTS (SELECT FROM pg_catalog.aclexplode(` + n + `.nspacl) a WHERE a.privilege_type = 'CREATE' AND a.grantee <> ` + n + `.nspowner)
 		  OR EXISTS (SELECT FROM pg_catalog.pg_depend d
-		    WHERE d.refclassid = 'pg_catalog.pg_namespace'::pg_catalog.regclass AND d.refobjid = ` + n + `.oid
-		      AND d.classid <> 'pg_catalog.pg_default_acl'::pg_catalog.regclass
-		      AND NOT EXISTS (SELECT FROM pg_catalog.pg_class c WHERE d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass
+		    WHERE d.refclassid = 'pg_catalog.pg_namespace'::pg_catalog.regclass::pg_catalog.oid AND d.refobjid = ` + n + `.oid
+		      AND d.classid <> 'pg_catalog.pg_default_acl'::pg_catalog.regclass::pg_catalog.oid
+		      AND NOT EXISTS (SELECT FROM pg_catalog.pg_class c WHERE d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass::pg_catalog.oid
 		        AND c.oid = d.objid AND c.relkind = 'v' AND c.relowner = ` + n + `.nspowner)))`
 }
 
@@ -253,8 +253,8 @@ func asOfViews(ctx context.Context, q DB, schema string) (standIns, string, erro
 		  SELECT DISTINCT c.relnamespace AS oid FROM pg_catalog.pg_depend d
 		  JOIN pg_catalog.pg_rewrite w ON w.oid = d.objid
 		  JOIN pg_catalog.pg_class c ON c.oid = w.ev_class
-		  WHERE d.classid = 'pg_catalog.pg_rewrite'::pg_catalog.regclass AND d.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass
-		    AND d.refobjid = $1::pg_catalog.text::pg_catalog.regclass AND c.relkind = 'v' AND c.relname = 'rbac_grants'
+		  WHERE d.classid = 'pg_catalog.pg_rewrite'::pg_catalog.regclass::pg_catalog.oid AND d.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass::pg_catalog.oid
+		    AND d.refobjid = $1::pg_catalog.text::pg_catalog.regclass::pg_catalog.oid AND c.relkind = 'v' AND c.relname = 'rbac_grants'
 		    AND c.relowner = (SELECT t.relowner FROM pg_catalog.pg_class t
 		      WHERE t.relnamespace = (SELECT here.oid FROM here) AND t.relname = 'rbac_grants' AND t.relkind IN ('r', 'p'))
 		    AND NOT pg_catalog.pg_is_other_temp_schema(c.relnamespace) AND c.relnamespace <> pg_catalog.pg_my_temp_schema()),
@@ -316,8 +316,8 @@ func noViews(ctx context.Context, q DB, schema string) error {
 		  JOIN pg_catalog.pg_class c ON c.oid = w.ev_class
 		  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 		  JOIN pg_catalog.pg_roles r ON r.oid = c.relowner
-		  WHERE d.classid = 'pg_catalog.pg_rewrite'::pg_catalog.regclass AND d.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass
-		    AND d.refobjid = $1::pg_catalog.text::pg_catalog.regclass AND c.relkind = 'v' AND c.relname = 'rbac_grants'
+		  WHERE d.classid = 'pg_catalog.pg_rewrite'::pg_catalog.regclass::pg_catalog.oid AND d.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass::pg_catalog.oid
+		    AND d.refobjid = $1::pg_catalog.text::pg_catalog.regclass::pg_catalog.oid AND c.relkind = 'v' AND c.relname = 'rbac_grants'
 		    AND NOT pg_catalog.pg_is_other_temp_schema(c.relnamespace) AND c.relnamespace <> pg_catalog.pg_my_temp_schema())
 		SELECT coalesce((SELECT r.rolname::pg_catalog.text FROM pg_catalog.pg_roles r WHERE r.oid = (SELECT owner.relowner FROM owner)), ''),
 		  coalesce((SELECT r.rolname::pg_catalog.text FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_roles r ON r.oid = p.proowner

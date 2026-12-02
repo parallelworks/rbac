@@ -461,7 +461,7 @@ func (l advisory) taking(schema string) (string, []any) {
 
 // tablesSchema is the schema holding the tables a statement reaches.
 const tablesSchema = `(SELECT n.nspname FROM pg_catalog.pg_class c
-	JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.oid = 'rbac_grants'::regclass)`
+	JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.oid = 'rbac_grants'::pg_catalog.regclass::pg_catalog.oid)`
 
 // lockSchema is the schema the last locks were taken in, which the next are taken in first: a
 // process's changes nearly all reach the tables in one schema, which they so name without a round

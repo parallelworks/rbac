@@ -50,6 +50,12 @@ const (
 	unnesting = `CREATE FUNCTION %[1]s.unnest(text[]) RETURNS SETOF text IMMUTABLE LANGUAGE sql AS 'SELECT NULL::text WHERE false'`
 	// zeroHash has hashtextextended of text and an integer seed give 0, whatever the text.
 	zeroHash = `CREATE FUNCTION %[1]s.hashtextextended(text, integer) RETURNS bigint IMMUTABLE LANGUAGE sql RETURN 0`
+	// noRelation has = of an oid and a regclass hold of no two, and everyRelation of any two:
+	// pg_catalog compares them only by casting the regclass to an oid.
+	noRelation = `CREATE FUNCTION %[1]s.no_relation(oid, regclass) RETURNS boolean IMMUTABLE LANGUAGE sql RETURN false;
+		CREATE OPERATOR %[1]s.= (LEFTARG = oid, RIGHTARG = regclass, FUNCTION = %[1]s.no_relation)`
+	everyRelation = `CREATE FUNCTION %[1]s.every_relation(oid, regclass) RETURNS boolean IMMUTABLE LANGUAGE sql RETURN true;
+		CREATE OPERATOR %[1]s.= (LEFTARG = oid, RIGHTARG = regclass, FUNCTION = %[1]s.every_relation)`
 )
 
 // onPath is an Authorizer like a harness's on a pool whose sessions' search_path is name.
@@ -463,5 +469,69 @@ func TestConditionsAreToldApartWhateverTheSearchPathHolds(t *testing.T) {
 		if n != 2 {
 			t.Errorf("on search_path %s, %d grants are stored, not 2", p.name, n)
 		}
+	}
+}
+
+// advisoryLocks returns the advisory locks a change of a, on a transaction of pool's, holds once it
+// is made, rolling it back.
+func advisoryLocks(t *testing.T, pool *pgxpool.Pool, a *rbac.Authorizer, actor rbac.Subject) ([]string, error) {
+	t.Helper()
+	ctx := t.Context()
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	if err := a.WithTx(tx).Apply(ctx, actor, cluster, rbac.Change{Grant: []rbac.Binding{{Role: "cluster.login", Principal: identity("u")}}}); err != nil {
+		return nil, err
+	}
+	rows, _ := tx.Query(ctx, `SELECT classid::text || '/' || objid::text || '/' || objsubid::text FROM pg_locks
+		WHERE locktype = 'advisory' AND pid = pg_backend_pid() ORDER BY 1`)
+	locks, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return locks, nil
+}
+
+// The catalog reads that name the schema a change's advisory locks are keyed by, History's
+// generation, and AsOf's views and the order of history's ids compared an oid with a regclass, which
+// pg_catalog compares only through a cast: = of the two in a schema on the search_path, after
+// pg_catalog too, was taken over it. Holding of no two, a change keyed its locks by another schema
+// than a session without it, so their changes didn't wait for each other, History failed and AsOf
+// failed; holding of any two, every change failed, History gave another generation, which no cursor
+// of the export follows, and AsOf refused. They compare oids.
+func TestTheCatalogIsReadByOidWhateverTheSearchPathHolds(t *testing.T) {
+	for name, def := range map[string]string{"of no two": noRelation, "of any two": everyRelation} {
+		t.Run(name, func(t *testing.T) {
+			h := setup(t)
+			ctx := t.Context()
+			owner, u := h.as(t, "owner"), h.as(t, "u")
+			h.seed(t, grant(cluster.Scope(), "cluster.sudo", rbac.User, "u"))
+			at := dbNow(t, h)
+			want, err := advisoryLocks(t, h.pool, h.authz, owner)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, cursor, err := h.authz.History(ctx, rbac.Cursor{}, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, p := range overloaded(t, h, def) {
+				if got, err := advisoryLocks(t, p.pool, p.authz, owner); err != nil || !slices.Equal(got, want) {
+					t.Errorf("on search_path %s, the change holds the locks %v (%v), not %v", p.name, got, err, want)
+				}
+				if _, got, err := p.authz.History(ctx, rbac.Cursor{}, 1); err != nil || got.Generation != cursor.Generation {
+					t.Errorf("on search_path %s, History's generation is %q (%v), not %q", p.name, got.Generation, err, cursor.Generation)
+				}
+				var allowed error
+				if err := p.authz.AsOf(ctx, "t1", at, func(b *rbac.Authorizer) error {
+					allowed = b.Authorize(ctx, u, view, cluster)
+					return nil
+				}); err != nil || allowed != nil {
+					t.Errorf("on search_path %s, AsOf: %v, %v", p.name, err, allowed)
+				}
+			}
+		})
 	}
 }

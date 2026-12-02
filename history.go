@@ -194,7 +194,7 @@ func followable(ctx context.Context, tx pgx.Tx, schema string, after Cursor) (ge
 		  (SELECT a.txid FROM `+history+` a WHERE a.txid >= pg_catalog.pg_snapshot_xmax(pg_catalog.pg_current_snapshot()) AND a.entity <> 'commit'
 		    AND a.txid IS DISTINCT FROM pg_catalog.pg_current_xact_id_if_assigned() ORDER BY a.txid DESC LIMIT 1)
 		FROM pg_catalog.pg_control_system() s, pg_catalog.pg_database d, pg_catalog.pg_class c
-		WHERE d.datname = pg_catalog.current_database() AND c.oid = $4::pg_catalog.text::pg_catalog.regclass`,
+		WHERE d.datname = pg_catalog.current_database() AND c.oid = $4::pg_catalog.text::pg_catalog.regclass::pg_catalog.oid`,
 		after.TxID, after.ID, storedTime(after.RecordedAt), history, after.following(), after.prunesFrom()).Scan(&generation, &held, &pruned, &ahead); err != nil {
 		return "", err
 	}
