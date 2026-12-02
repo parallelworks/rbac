@@ -1573,7 +1573,10 @@ type Predicate struct {
 // its own statements read, so the host's session needn't name that schema on its search_path, and
 // one it names first holding a table or function of the same name isn't read in their place; the
 // host's role needs SELECT on the tables and EXECUTE on the function. One built within AsOf's read
-// names them by the read's search_path, whose views of the time stand in for the tables (AsOf).
+// names them by the read's search_path, whose views of the time stand in for the tables (AsOf), and
+// keeps no row but within a read of the same installation's views, at the same time, on the same
+// database cluster: run within another installation's read, as of another schema in the database
+// at the same time, it would read the other's history.
 // Column names are trusted host code; every value is an argument. It counts
 // only unconditional grants, and leaves out every resource a deny covers, conditional ones
 // included, so it never keeps one Authorize refuses: Reachable's Conditional and ConditionalExcept

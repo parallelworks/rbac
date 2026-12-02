@@ -1376,7 +1376,13 @@ flowchart LR
   Nor where its client_encoding isn't UTF8, in which PostgreSQL converts the condition's arguments,
   the subject's keys among them, which would then match none of the denies naming it. Nor, but for
   one built in `AsOf`'s read, where `AsOf`'s settings stand in the transaction (`rbac.as_of`), as
-  history's views then stand in for the tables. Its operators and functions are found by the host
+  history's views then stand in for the tables; and one built there keeps none but in a read of the
+  same time, of its own installation's views, by their schema's oid, as the current schema, and on
+  its own cluster (`rbac.as_of_cluster`): it names the tables by the read's path, so in another
+  installation's read at the same time it read the other's views, and kept what the other's grants
+  gave, and the views read every cluster's records, as another cluster's schema can have the oid.
+  The views read only their read's tenant, where one of another tenant finds nothing of its own.
+  Its operators and functions are found by the host
   session's search_path, which can name a schema another role creates in: PostgreSQL takes one
   exact in its types there over pg_catalog's of any array or element wherever the path names it,
   after pg_catalog too, as `&&(text[], text[])` over `&&(anyarray, anyarray)`, which kept every row.
@@ -1601,8 +1607,8 @@ flowchart TB
   carried it, `New` of it, of a DB wrapping it or of a savepoint begun on it, and read the time's rows
   by the present clock, allowing grants and label values revoked since; and a
   `Filter` condition of no time keeps no row there, and one `AsOf`'s read built none but where
-  that read's `rbac.as_of` stands, as once it returns it would read the tables as they are now by a
-  time past, costing nothing measurable: 2,000 `Authorize`
+  that read's `rbac.as_of`, `rbac.as_of_cluster` and views' schema stand, as once it returns it
+  would read the tables as they are now by a time past, costing nothing measurable: 2,000 `Authorize`
   under `WithTx` took 547 to 588 µs each with it, and 562 to 588 µs without.
 - **Rows in one order.** Under its advisory locks, a change holds the rows it may wait for in one
   order of tables, each table's in its own order: eligibilities (by scope, principal and id), denies
