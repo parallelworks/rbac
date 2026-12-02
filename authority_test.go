@@ -7538,6 +7538,9 @@ func TestBeforeStatementFailsWhereNoStatementHoldsItsMarker(t *testing.T) {
 		}
 		return
 	}
+	// Its children need the database, and without one skip, as every test needing it does: so does
+	// this one, which would otherwise take their skip for a pass that should have failed.
+	pgtest.URL(t)
 	for _, c := range []struct {
 		marker string
 		fails  bool
