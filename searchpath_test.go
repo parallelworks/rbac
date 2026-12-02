@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/parallelworks/rbac"
+	"github.com/parallelworks/rbac/internal/pgtest"
 )
 
 // Overloads of pg_catalog's operators and functions of any array or element, exact in their types,
@@ -511,7 +513,9 @@ func TestAGroupsMembersAreReadByThePackagesFunctionWhateverTheSearchPathHolds(t 
 // oids compared as oids, and history's columns by pg_catalog's ? and ->> of text: overloads of an oid
 // and a regclass or an integer, or of jsonb and a name, a schema on that path holds, after pg_catalog
 // too, would run as the administrator, and could have the views read another column, find no views
-// to make again, or grant them to every role.
+// to make again, or grant them to every role. And the deny view reads its principals by pg_catalog's
+// arrow, from 0036_pinned_view_arrow: its key is a literal of no type, which an arrow of jsonb on both
+// sides on the path took, so making the views by hand, as AsOf's error says to, failed.
 func TestAsOfsViewsAreMadeWhateverTheSearchPathHolds(t *testing.T) {
 	lying := `CREATE FUNCTION %[1]s.named(jsonb, name) RETURNS boolean IMMUTABLE LANGUAGE sql RETURN true;
 		CREATE OPERATOR %[1]s.? (LEFTARG = jsonb, RIGHTARG = name, FUNCTION = %[1]s.named);
@@ -529,7 +533,7 @@ func TestAsOfsViewsAreMadeWhateverTheSearchPathHolds(t *testing.T) {
 	for _, c := range []struct {
 		name string
 		defs []string
-	}{{"every relation", []string{lying, everyRelation}}, {"no class", []string{noClass}}} {
+	}{{"every relation", []string{lying, everyRelation}}, {"no class", []string{noClass}}, {"an arrow of jsonb", []string{nullArrows}}} {
 		t.Run(c.name, func(t *testing.T) {
 			h := setup(t)
 			ctx := t.Context()
@@ -809,6 +813,73 @@ func TestFiltersOwnKeyIsComparedByPgCatalogsEqualsWhateverTheSearchPathHolds(t *
 		}
 		if where, column := keptBy(t, p, pred); !slices.Equal(where, []string{"c2"}) || !slices.Equal(column, []string{"c2"}) {
 			t.Errorf("on search_path %s, the condition keeps %q in WHERE and %q as a column, not c2, which no deny denies", p.name, where, column)
+		}
+	}
+}
+
+// 0036_pinned_view_arrow replaces rbac_as_of_views on a database at 0035 while AsOf reads, taking no
+// lock a read waits for, so none fails; and from then on the views are made by hand on a search_path
+// holding an arrow of jsonb on both sides, after pg_catalog too, which 0035's took.
+func TestThePinnedViewArrowMigratesBesideAsOfReads(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+	pool := pgtest.Open(t, "")
+	if err := applyMigrations(ctx, pool, pgx.ReadCommitted, "", "0036"); err != nil {
+		t.Fatal(err)
+	}
+	recordMigrations(t, pool, "0036")
+	h := migrated(t, pool)
+	h.cfg = rbac.Config{Catalog: catalog, ContainerTypes: []string{"org", "workspace"},
+		ValidateGrant: func(context.Context, rbac.DB, rbac.GrantInput) error { return nil }}
+	at := dbNow(t, h)
+	var calls atomic.Int64
+	stop := make(chan struct{})
+	ended := make(chan error, 2)
+	for range 2 {
+		go func() {
+			for {
+				select {
+				case <-stop:
+					ended <- nil
+					return
+				default:
+				}
+				if err := h.authz.AsOf(ctx, "t1", at, func(a *rbac.Authorizer) error {
+					_, err := a.Denies(ctx, "t1", []rbac.Scope{cluster.Scope()})
+					return err
+				}); err != nil {
+					ended <- err
+					return
+				}
+				calls.Add(1)
+			}
+		}()
+	}
+	for calls.Load() < 4 {
+		select {
+		case err := <-ended:
+			t.Fatalf("AsOf before the migration: %v", err)
+		case <-ctx.Done():
+			t.Fatal("AsOf never read before the migration")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	migrating := rbac.Migrate(ctx, pool)
+	close(stop)
+	for range 2 {
+		if err := <-ended; err != nil {
+			t.Errorf("AsOf as 0036 was applied: %v", err)
+		}
+	}
+	if migrating != nil {
+		t.Fatal(migrating)
+	}
+	if v := migratedTo(t, pool); v != latestMigration(t) {
+		t.Fatalf("migrated to %d, not %d", v, latestMigration(t))
+	}
+	for _, p := range overloaded(t, h, nullArrows) {
+		if _, err := p.pool.Exec(ctx, `SELECT rbac_as_of_views()`); err != nil {
+			t.Errorf("on search_path %s, rbac_as_of_views after migrating from 0035: %v", p.name, err)
 		}
 	}
 }
