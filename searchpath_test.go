@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -46,6 +47,12 @@ const (
 	// renaming has || of a name and text give pg_catalog, whatever they are.
 	renaming = `CREATE FUNCTION %[1]s.renaming(name, text) RETURNS text IMMUTABLE LANGUAGE sql RETURN 'pg_catalog';
 		CREATE OPERATOR %[1]s.|| (LEFTARG = name, RIGHTARG = text, FUNCTION = %[1]s.renaming)`
+	// nullArrows has -> and ->> of jsonb and a jsonb key give NULL: pg_catalog's take a text key,
+	// so an untyped literal key is taken as jsonb, an exact match for these.
+	nullArrows = `CREATE FUNCTION %[1]s.no_field(jsonb, jsonb) RETURNS jsonb IMMUTABLE LANGUAGE sql RETURN NULL::jsonb;
+		CREATE OPERATOR %[1]s.-> (LEFTARG = jsonb, RIGHTARG = jsonb, FUNCTION = %[1]s.no_field);
+		CREATE FUNCTION %[1]s.no_text(jsonb, jsonb) RETURNS text IMMUTABLE LANGUAGE sql RETURN NULL::text;
+		CREATE OPERATOR %[1]s.->> (LEFTARG = jsonb, RIGHTARG = jsonb, FUNCTION = %[1]s.no_text)`
 	// unnesting has unnest of a text array give no element.
 	unnesting = `CREATE FUNCTION %[1]s.unnest(text[]) RETURNS SETOF text IMMUTABLE LANGUAGE sql AS 'SELECT NULL::text WHERE false'`
 	// zeroHash has hashtextextended of text and an integer seed give 0, whatever the text.
@@ -648,5 +655,51 @@ func TestTheCatalogIsReadByOidWhateverTheSearchPathHolds(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// History's prunes are read by the keys of their records' JSON, by arrows whose keys are untyped
+// literals, for which pg_catalog has no operator exact in its types: they name pg_catalog's, so one
+// of (jsonb, jsonb) a schema on the search_path holds, after pg_catalog too, is taken by none, which
+// read each key as JSON and failed every AsOf, History from a cursor and PruneHistory.
+func TestHistorysPrunesAreReadWhateverTheSearchPathHolds(t *testing.T) {
+	h := setup(t)
+	ctx := t.Context()
+	through := interleaved(t, h)
+	first, _, err := h.authz.History(ctx, rbac.Cursor{}, 1)
+	if err != nil || len(first) != 1 {
+		t.Fatalf("History = %d records, %v", len(first), err)
+	}
+	_, behind, err := h.authz.History(ctx, rbac.Cursor{}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	early := dbNow(t, h)
+	paths := overloaded(t, h, nullArrows)
+	for _, p := range paths {
+		if _, _, err := p.authz.History(ctx, behind, rbac.MaxHistory); err != nil {
+			t.Errorf("on search_path %s, History from a cursor: %v", p.name, err)
+		}
+	}
+	before := dbNow(t, h)
+	n, err := rbac.PruneHistory(ctx, paths[0].pool, before, through)
+	if err != nil || n != 8 {
+		t.Fatalf("on search_path %s, PruneHistory = %d, %v", paths[0].name, n, err)
+	}
+	for _, p := range paths {
+		// Again, which reads where the last prune of the same time and cursor stopped.
+		if n, err := rbac.PruneHistory(ctx, p.pool, before, through); err != nil || n != 0 {
+			t.Errorf("on search_path %s, PruneHistory again = %d, %v", p.name, n, err)
+		}
+		if _, _, err := p.authz.History(ctx, behind, rbac.MaxHistory); !errors.Is(err, rbac.ErrInvalid) || !strings.Contains(err.Error(), "a prune deleted records after the cursor") {
+			t.Errorf("on search_path %s, History from before what a prune deleted: %v", p.name, err)
+		}
+		read := func(*rbac.Authorizer) error { return nil }
+		if err := p.authz.AsOf(ctx, "t1", early, read); !errors.Is(err, rbac.ErrInvalid) || !strings.Contains(err.Error(), "pruned past the time") {
+			t.Errorf("on search_path %s, AsOf before the prune's time: %v", p.name, err)
+		}
+		if err := p.authz.AsOf(ctx, "t1", dbNow(t, h), read); err != nil {
+			t.Errorf("on search_path %s, AsOf now: %v", p.name, err)
+		}
 	}
 }
