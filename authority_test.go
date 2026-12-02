@@ -3953,7 +3953,7 @@ func TestReadsOfAnIdentityInManyTenantsAreCostedBelowJIT(t *testing.T) {
 			read := 0
 			for i, sql := range rec.sqls {
 				// The settings a batch plans its read with, and puts back, as it ran them.
-				if strings.HasPrefix(sql, "SELECT set_config(") {
+				if strings.HasPrefix(sql, "SELECT pg_catalog.set_config(") {
 					if _, err := tx.Exec(ctx, sql, rec.args[i]...); err != nil {
 						t.Fatal(err)
 					}
@@ -5803,7 +5803,7 @@ func TestReachableReadsPastTheBoundWithoutJIT(t *testing.T) {
 	read := 0
 	for i, sql := range rec.sqls {
 		// The settings a batch plans its read with, and puts back, as it ran them.
-		if strings.HasPrefix(sql, "SELECT set_config(") {
+		if strings.HasPrefix(sql, "SELECT pg_catalog.set_config(") {
 			if _, err := tx.Exec(ctx, sql, rec.args[i]...); err != nil {
 				t.Fatal(err)
 			}
@@ -5876,7 +5876,7 @@ func TestFilterCountsWithoutJIT(t *testing.T) {
 	read := 0
 	for i, sql := range rec.sqls {
 		// The settings a batch plans its read with, and puts back, as it ran them.
-		if strings.HasPrefix(sql, "SELECT set_config(") {
+		if strings.HasPrefix(sql, "SELECT pg_catalog.set_config(") {
 			if _, err := tx.Exec(ctx, sql, rec.args[i]...); err != nil {
 				t.Fatal(err)
 			}
@@ -7574,7 +7574,7 @@ func scansWholePlanned(ctx context.Context, t *testing.T, pool *pgxpool.Pool, wh
 	}
 	read := map[string]bool{}
 	for i, sql := range rec.sqls {
-		if strings.HasPrefix(sql, "SELECT set_config(") {
+		if strings.HasPrefix(sql, "SELECT pg_catalog.set_config(") {
 			if _, err := tx.Exec(ctx, sql, rec.args[i]...); err != nil {
 				t.Fatal(err)
 			}
@@ -7774,7 +7774,7 @@ func (p *pagesOfStatements) QueryRow(ctx context.Context, sql string, args ...an
 func (p *pagesOfStatements) SendBatch(ctx context.Context, b *pgx.Batch) pgx.BatchResults {
 	var sqls []string
 	for _, q := range b.QueuedQueries {
-		if !strings.HasPrefix(q.SQL, "SELECT set_config(") {
+		if !strings.HasPrefix(q.SQL, "SELECT pg_catalog.set_config(") {
 			sqls = append(sqls, q.SQL)
 		}
 	}

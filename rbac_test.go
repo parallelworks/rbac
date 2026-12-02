@@ -12508,6 +12508,7 @@ func TestACheckDecidesNoEarlierThanATimeDeleteExpiredRecordedAfterItsStatementBe
 			defer cancel()
 			cfg := h.pool.Config()
 			cfg.ConnConfig.DefaultQueryExecMode = mode
+			cfg.ConnConfig.RuntimeParams["application_name"] = "check"
 			pool, err := pgxpool.NewWithConfig(bounded, cfg)
 			if err != nil {
 				t.Fatal(err)
@@ -12539,8 +12540,11 @@ func TestACheckDecidesNoEarlierThanATimeDeleteExpiredRecordedAfterItsStatementBe
 				case err := <-done:
 					t.Fatalf("the check didn't wait for the lock on the denies: %v", err)
 				default:
+					// Under the simple protocol a batch is one query, whose text pg_stat_activity cuts at
+					// track_activity_query_size, before the statement reading rbac_expired.
 					if err := h.pool.QueryRow(bounded, `SELECT EXISTS (SELECT FROM pg_stat_activity
-						WHERE $1::int = ANY(pg_blocking_pids(pid)) AND query LIKE '%rbac_expired%')`, pid).Scan(&waiting); err != nil {
+						WHERE $1::int = ANY(pg_blocking_pids(pid)) AND application_name = 'check' AND (query LIKE '%rbac_expired%'
+						  OR octet_length(query) >= (SELECT setting::int FROM pg_settings WHERE name = 'track_activity_query_size') - 1))`, pid).Scan(&waiting); err != nil {
 						t.Fatal(err)
 					}
 				}
