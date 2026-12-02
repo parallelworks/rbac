@@ -520,7 +520,7 @@ func (a *Authorizer) readAsOf(ctx context.Context, tx pgx.Tx, tenant string, at 
 		return standIns{}, err
 	}
 	b := *a
-	b.db, b.asOf, b.asOfAt, b.history, b.schema = tx, true, set.at, historyTable(schema), schema
+	b.db, b.asOf, b.asOfAt, b.asOfCluster, b.asOfViews, b.history, b.schema = tx, true, set.at, set.cluster, views.id, historyTable(schema), schema
 	b.cfg.Now = func() time.Time { return at }
 	// A change is refused before its transaction, so the host is never asked about one that can't
 	// be made.

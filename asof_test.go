@@ -682,6 +682,114 @@ func TestAFilterConditionOfNoTimeKeepsNoRowWhereAsOfsSettingsStand(t *testing.T)
 	}
 }
 
+// Two installations of the package in one database, in schemas P and Q, as a host with a schema per
+// customer has, each with a tenant t1: u holds cluster.login on c2 in P, and on c1 in Q. A Filter
+// condition built within P's AsOf read names the tables by the read's search_path, and its guard
+// compared only the read's time, so run in the host's query within Q's read at the same time it read
+// Q's views, and kept c1, which P's Authorize of u denies as of that time. It keeps no row but in a
+// read of its own installation's views, on its own cluster: the views read every cluster's records,
+// so in a read naming another cluster, as one of another cluster whose views' schema has the same
+// oid, it kept c2 by this one's. In a read of another tenant, whose rows alone the views read, it
+// keeps nothing, as P's live condition does in any read (#170).
+func TestAFilterConditionAsOfATimeKeepsNoRowInAnotherInstallationsRead(t *testing.T) {
+	p, q := setup(t), setup(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+	c2 := cluster
+	c2.ID = "c2"
+	u := p.as(t, "u")
+	q.as(t, "u")
+	p.seed(t, grant(c2.Scope(), "cluster.login", rbac.User, "u"))
+	q.seed(t, grant(cluster.Scope(), "cluster.login", rbac.User, "u"))
+	// In P's t2, u holds cluster.login on c1, as it does in Q's t1.
+	if _, err := p.pool.Exec(ctx, `INSERT INTO rbac_memberships (tenant, principal_kind, principal_id) VALUES ('t2', 'user', 'u');
+		INSERT INTO rbac_grants (tenant, scope_type, scope_id, principal_kind, principal_id, role) VALUES ('t2', 'cluster', 'c1', 'user', 'u', 'cluster.login')`); err != nil {
+		t.Fatal(err)
+	}
+	for _, h := range []*harness{p, q} {
+		if _, err := h.pool.Exec(ctx, `CREATE TABLE clusters (tenant text NOT NULL, id text NOT NULL, path text[] NOT NULL)`); err != nil {
+			t.Fatal(err)
+		}
+		for _, r := range []rbac.Resource{cluster, c2} {
+			if _, err := h.pool.Exec(ctx, `INSERT INTO clusters VALUES ('t1', $1, $2)`, r.ID, h.path(t, r)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	at := dbNow(t, p)
+	cols := rbac.Columns{Tenant: "tenant", Path: "path"}
+	var asOfP rbac.Predicate
+	if err := p.authz.AsOf(ctx, "t1", at, func(b *rbac.Authorizer) error {
+		if err := b.Authorize(ctx, u, login, cluster); !errors.Is(err, rbac.ErrDenied) {
+			t.Errorf("in P, as of the time, u on c1: %v", err)
+		}
+		var err error
+		asOfP, err = b.Filter(ctx, u, login, "t1", "cluster", cols, 1)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	liveP, err := p.authz.Filter(ctx, u, login, "t1", "cluster", cols, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// read runs on a host's transaction of h's pool within h's AsOf read of tenant as of at.
+	within := func(h *harness, tenant string, read func(tx pgx.Tx)) {
+		t.Helper()
+		tx, err := h.pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+		if err := h.authz.WithTx(tx).AsOf(ctx, tenant, at, func(*rbac.Authorizer) error {
+			read(tx)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	kept := func(tx pgx.Tx, pred rbac.Predicate) []string {
+		t.Helper()
+		rows, err := tx.Query(ctx, `SELECT id FROM clusters WHERE `+pred.SQL+` ORDER BY id`, pred.Args...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ids
+	}
+	within(p, "t1", func(tx pgx.Tx) {
+		if got := kept(tx, asOfP); !slices.Equal(got, []string{"c2"}) {
+			t.Errorf("in P's read, P's condition keeps %q, not c2", got)
+		}
+		// As a read on another cluster.
+		if _, err := tx.Exec(ctx, `SAVEPOINT other_cluster; SELECT pg_catalog.set_config('rbac.as_of_cluster', '1', true)`); err != nil {
+			t.Fatal(err)
+		}
+		if got := kept(tx, asOfP); len(got) > 0 {
+			t.Errorf("in P's read naming another cluster, P's condition keeps %q", got)
+		}
+		if _, err := tx.Exec(ctx, `ROLLBACK TO SAVEPOINT other_cluster`); err != nil {
+			t.Fatal(err)
+		}
+	})
+	within(p, "t2", func(tx pgx.Tx) {
+		if got := kept(tx, asOfP); len(got) > 0 {
+			t.Errorf("in P's read of t2, P's condition of t1 keeps %q", got)
+		}
+	})
+	within(q, "t1", func(tx pgx.Tx) {
+		if got := kept(tx, asOfP); len(got) > 0 {
+			t.Errorf("in Q's read, P's condition keeps %q, which Q's grants give", got)
+		}
+		if got := kept(tx, liveP); len(got) > 0 {
+			t.Errorf("in Q's read, P's live condition keeps %q", got)
+		}
+	})
+}
+
 // A Filter condition AsOf's read built, run once read returned, on the host's transaction or the
 // pool, read the tables as they are now by the time of the past, so kept what a grant that had
 // expired since gave, which a check refused. It keeps no row but where the read's settings stand.
