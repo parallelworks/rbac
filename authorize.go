@@ -1639,7 +1639,11 @@ func (a *Authorizer) Filter(ctx context.Context, s Subject, p Permission, tenant
 	// it, so each comparison that decides names the default one, the tenant's as text, as the
 	// column needn't be, or compares keys as an object does, byte for byte. The tenant and the path
 	// are compared in the column's own collation too, which its indexes are in, so they serve
-	// whatever it is.
+	// whatever it is. And each comparison with a host column names pg_catalog's operator: of a column
+	// of another type than text, as varchar or a domain over text, pg_catalog has no `=` exact in its
+	// types, so one in any schema on the host's search_path, after pg_catalog too, would be taken, and
+	// run in the host's query as its role. pg_catalog's reaches text's through the column's cast to
+	// it, which an index on the column serves as it did.
 	above, denied := a.reaching(resourceType), a.reaching(resourceType)
 	// A row's own key is its path's first, at the array's lower bound: an array can start from any
 	// subscript, and one stored from 0 holds its second key, a container's, at 1, which no deny or
@@ -1662,7 +1666,7 @@ func (a *Authorizer) Filter(ctx context.Context, s Subject, p Permission, tenant
 	var deniedByKey string
 	if !a.contains(resourceType) {
 		denied = slices.DeleteFunc(denied, func(t string) bool { return t == resourceType })
-		deniedByKey = fmt.Sprintf(`NOT %s IN (%s) AND `, own, denies("ARRAY["+arg(9)+"::text]"))
+		deniedByKey = fmt.Sprintf(`NOT %s OPERATOR(pg_catalog.=) ANY (%s) AND `, own, denies("ARRAY["+arg(9)+"::text]"))
 	}
 	// The label, against the holding read now, as conditions of label grants can be evaluated only
 	// here, not in the statement: read first, as its read can have the call decide later
@@ -1710,11 +1714,11 @@ func (a *Authorizer) Filter(ctx context.Context, s Subject, p Permission, tenant
 		reached = keyed(cols.Path, grants(arg(5)))
 	case resources > maxOverlap:
 		above = denied
-		reached = fmt.Sprintf(`(%[4]s IN (%[3]s) OR %[1]s OPERATOR(pg_catalog.&&) %[2]s AND %[1]s OPERATOR(pg_catalog.&&) (%[2]s COLLATE "default"))`,
+		reached = fmt.Sprintf(`(%[4]s OPERATOR(pg_catalog.=) ANY (%[3]s) OR %[1]s OPERATOR(pg_catalog.&&) %[2]s AND %[1]s OPERATOR(pg_catalog.&&) (%[2]s COLLATE "default"))`,
 			cols.Path, overlap, grants("ARRAY["+arg(9)+"::text]"), own)
 	}
 	pred := Predicate{
-		SQL: fmt.Sprintf(`(%[1]s = %[2]s AND (%[1]s)::text = %[4]s::text COLLATE "default" AND %[3]s
+		SQL: fmt.Sprintf(`(%[1]s OPERATOR(pg_catalog.=) %[2]s AND (%[1]s)::text OPERATOR(pg_catalog.=) %[4]s::text COLLATE "default" AND %[3]s
 			AND %[6]s%[5]s IS FALSE)`,
 			cols.Tenant, arg(0), reached, arg(1), keyed(typed, denies(arg(16))), deniedByKey),
 		Args: filterArgs(above),

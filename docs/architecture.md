@@ -1381,10 +1381,16 @@ flowchart LR
   exact in its types there over pg_catalog's of any array or element wherever the path names it,
   after pg_catalog too, as `&&(text[], text[])` over `&&(anyarray, anyarray)`, which kept every row.
   So the condition names pg_catalog's for each function and each operator of arrays, as
-  `OPERATOR(pg_catalog.&&)`, and leaves to the path only those pg_catalog defines of the very types
-  they compare, as `=` of text, which it finds in pg_catalog first unless the path names another
-  schema before it (Database roles). It keeps only the rows whose own key is of the listed type, as
-  a grant on a container reaches every row under it, of any type, so one table can hold several.
+  `OPERATOR(pg_catalog.&&)`, and for each comparison with a host's column, whose type is the
+  host's: of a `varchar` or domain tenant column pg_catalog has no `=` exact in its type, so
+  `=(varchar, varchar)` on the path was taken, ran in the host's query, and answering false kept no
+  row; and of a `varchar[]` path a row's own key, read among the denies on resources of the type by
+  `=(varchar, text)`, kept a row a deny on it denied. pg_catalog's `=` reaches text's through the
+  column's cast, which an index on the column serves as before. It leaves to the path only those
+  pg_catalog defines of the very types they compare, as `=` of text, which it finds in pg_catalog
+  first unless the path names another schema before it (Database roles). It keeps only the rows
+  whose own key is of the listed type, as a grant on a container reaches every row under it, of any
+  type, so one table can hold several.
   The planner has no statistics of a path's first key and counts a test of it alone as keeping one
   row in 200, which would turn a sorted page of a table of one type, whose condition no index
   serves, into a read and sort of the whole tenant. So the type picks the keys a row's denies are
@@ -2263,7 +2269,13 @@ PostgreSQL expands only as so spelled, into pg_catalog's, and `hashtextextended`
 on grants is matched by, called with a bigint seed, the types of pg_catalog's; every operator of
 arrays names pg_catalog's, `OPERATOR(pg_catalog.&&)`, `@>`, `<@`, `||`, and a stored list is
 compared with the one a change writes by `OPERATOR(pg_catalog.<>)`, not in the row its other columns
-are compared as. A catalog's oid is compared with an oid, `'rbac_grants'::regclass::oid`, not the
+are compared as. An operand of no type, as a literal, takes the other's type where pg_catalog has no
+operator of the two: `->` and `->>` of JSON take a text key, so `->(jsonb, jsonb)` on the path took
+history's reads of a prune's record by its keys, `after->'last'`, read the key as JSON, and failed
+every `AsOf`, `History` from a cursor and `PruneHistory`; so each arrow with a literal key names
+pg_catalog's, `OPERATOR(pg_catalog.->)`, which resolves to the operator and text constant the index
+of prunes by the last record each deleted (`rbac_history_prune_lasts`) holds, so it still serves
+them. A catalog's oid is compared with an oid, `'rbac_grants'::regclass::oid`, not the
 `regclass`, which pg_catalog compares only through a cast: `=(oid, regclass)` on the path took the
 schema a change keys its advisory locks by (`tablesSchema`), so changes in sessions with and without
 it didn't wait for each other, History's generation, and `AsOf`'s finding of its views.

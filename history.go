@@ -230,10 +230,13 @@ func (c Cursor) prunesFrom() uint64 { return max(c.Horizon, c.TxID) }
 // pruneLastTxid and pruneLastID are SQL for the last record a prune, g, deleted, by its txid and id,
 // or for one recorded before migration 0020, the cursor it went through, past which it deleted none:
 // written as history's index of prunes by it (rbac_history_prune_lasts) writes them, so a query
-// naming them reads that index.
+// naming them reads that index. The arrows name pg_catalog's: their keys are untyped literals, for
+// which pg_catalog has no operator exact in its types, so one of (jsonb, jsonb) in any schema on the
+// search_path, after pg_catalog too, would be taken, and fail every read with the key as JSON. The
+// index matches them all the same, as both resolve to the operator and text constant it holds.
 const (
-	pruneLastTxid = `(coalesce(g.after->'last', g.after->'through')->>'txid')::pg_catalog.xid8`
-	pruneLastID   = `(coalesce(g.after->'last', g.after->'through')->>'id')::bigint`
+	pruneLastTxid = `(coalesce(g.after OPERATOR(pg_catalog.->) 'last', g.after OPERATOR(pg_catalog.->) 'through') OPERATOR(pg_catalog.->>) 'txid')::pg_catalog.xid8`
+	pruneLastID   = `(coalesce(g.after OPERATOR(pg_catalog.->) 'last', g.after OPERATOR(pg_catalog.->) 'through') OPERATOR(pg_catalog.->>) 'id')::bigint`
 )
 
 // prunedPast is SQL for whether a prune recorded in history, SQL for its table, by a transaction from
@@ -429,9 +432,9 @@ func pruneWindow(ctx context.Context, tx pgx.Tx, before time.Time, through Curso
 	// where history's statistics hold no prune, the planner counts them as none, and would read
 	// every prune by history's index of prunes, as for the check of through (prunedPast).
 	if from < 0 {
-		if err := tx.QueryRow(ctx, `SELECT coalesce(pg_catalog.max(p.reached), 0) FROM (SELECT (after->>'reached')::bigint AS reached FROM `+history+`
+		if err := tx.QueryRow(ctx, `SELECT coalesce(pg_catalog.max(p.reached), 0) FROM (SELECT (after OPERATOR(pg_catalog.->>) 'reached')::bigint AS reached FROM `+history+`
 			WHERE tenant = '' AND entity = 'history' AND key = `+pruneKey+`
-			  AND op = 'prune' AND after->'through' = `+pruneThrough+` ORDER BY effective_at DESC) p`,
+			  AND op = 'prune' AND after OPERATOR(pg_catalog.->) 'through' = `+pruneThrough+` ORDER BY effective_at DESC) p`,
 			before, through.TxID, through.ID).Scan(&from); err != nil {
 			return 0, nil, err
 		}

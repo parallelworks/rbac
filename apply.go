@@ -427,6 +427,16 @@ func (a *Authorizer) changing(actor Subject, on Resource, cs *constrained) error
 // from every bigint key, as a scope's or a principal's lock takes: so no id an actor chooses
 // reaches one, however the hash fares.
 
+// tenantsOfIdentity is the statement DeletePrincipalEverywhere reads up to $2 of the tenants an
+// identity, $1, is in by. A constant, so the test that commits a change as it is sent names it as
+// it is, not text it once held.
+const tenantsOfIdentity = `SELECT tenant FROM rbac_grants WHERE principal = $1
+	UNION SELECT tenant FROM rbac_eligibilities WHERE principal = $1
+	UNION SELECT tenant FROM rbac_memberships WHERE principal = $1
+	UNION (SELECT tenant FROM rbac_members WHERE principal = ANY(ARRAY[$1::text]) ORDER BY principal, tenant)
+	UNION SELECT tenant FROM rbac_eligibilities WHERE ctid >= '(0,0)' AND approvers OPERATOR(pg_catalog.@>) ARRAY[$1::text]
+	UNION SELECT tenant FROM rbac_denies WHERE ctid >= '(0,0)' AND exempt OPERATOR(pg_catalog.@>) ARRAY[$1::text] ORDER BY tenant LIMIT $2`
+
 // lockName is the name of a tenant's lock of a kind on key, in the tables of schema, key empty for
 // a lock no id names, and tenant too for Migrate's.
 func lockName(schema, kind, tenant, key string) string {
@@ -4518,12 +4528,7 @@ func (a *Authorizer) DeletePrincipalEverywhere(ctx context.Context, actor, p Pri
 			// each table was read through a whole index, in its order. In one statement, so the tenants
 			// are of one moment: read apart, a change between the reads naming it where it stopped
 			// approving had that tenant found by neither, and its grant there kept.
-			rows, err := a.queryByIndexes(ctx, tx, `SELECT tenant FROM rbac_grants WHERE principal = $1
-				UNION SELECT tenant FROM rbac_eligibilities WHERE principal = $1
-				UNION SELECT tenant FROM rbac_memberships WHERE principal = $1
-				UNION (SELECT tenant FROM rbac_members WHERE principal = ANY(ARRAY[$1::text]) ORDER BY principal, tenant)
-				UNION SELECT tenant FROM rbac_eligibilities WHERE ctid >= '(0,0)' AND approvers OPERATOR(pg_catalog.@>) ARRAY[$1::text]
-				UNION SELECT tenant FROM rbac_denies WHERE ctid >= '(0,0)' AND exempt OPERATOR(pg_catalog.@>) ARRAY[$1::text] ORDER BY tenant LIMIT $2`, p.key(), batch)
+			rows, err := a.queryByIndexes(ctx, tx, tenantsOfIdentity, p.key(), batch)
 			if err != nil {
 				return err
 			}

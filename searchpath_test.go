@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -46,6 +47,12 @@ const (
 	// renaming has || of a name and text give pg_catalog, whatever they are.
 	renaming = `CREATE FUNCTION %[1]s.renaming(name, text) RETURNS text IMMUTABLE LANGUAGE sql RETURN 'pg_catalog';
 		CREATE OPERATOR %[1]s.|| (LEFTARG = name, RIGHTARG = text, FUNCTION = %[1]s.renaming)`
+	// nullArrows has -> and ->> of jsonb and a jsonb key give NULL: pg_catalog's take a text key,
+	// so an untyped literal key is taken as jsonb, an exact match for these.
+	nullArrows = `CREATE FUNCTION %[1]s.no_field(jsonb, jsonb) RETURNS jsonb IMMUTABLE LANGUAGE sql RETURN NULL::jsonb;
+		CREATE OPERATOR %[1]s.-> (LEFTARG = jsonb, RIGHTARG = jsonb, FUNCTION = %[1]s.no_field);
+		CREATE FUNCTION %[1]s.no_text(jsonb, jsonb) RETURNS text IMMUTABLE LANGUAGE sql RETURN NULL::text;
+		CREATE OPERATOR %[1]s.->> (LEFTARG = jsonb, RIGHTARG = jsonb, FUNCTION = %[1]s.no_text)`
 	// unnesting has unnest of a text array give no element.
 	unnesting = `CREATE FUNCTION %[1]s.unnest(text[]) RETURNS SETOF text IMMUTABLE LANGUAGE sql AS 'SELECT NULL::text WHERE false'`
 	// zeroHash has hashtextextended of text and an integer seed give 0, whatever the text.
@@ -648,5 +655,160 @@ func TestTheCatalogIsReadByOidWhateverTheSearchPathHolds(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// History's prunes are read by the keys of their records' JSON, by arrows whose keys are untyped
+// literals, for which pg_catalog has no operator exact in its types: they name pg_catalog's, so one
+// of (jsonb, jsonb) a schema on the search_path holds, after pg_catalog too, is taken by none, which
+// read each key as JSON and failed every AsOf, History from a cursor and PruneHistory.
+func TestHistorysPrunesAreReadWhateverTheSearchPathHolds(t *testing.T) {
+	h := setup(t)
+	ctx := t.Context()
+	through := interleaved(t, h)
+	first, _, err := h.authz.History(ctx, rbac.Cursor{}, 1)
+	if err != nil || len(first) != 1 {
+		t.Fatalf("History = %d records, %v", len(first), err)
+	}
+	_, behind, err := h.authz.History(ctx, rbac.Cursor{}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	early := dbNow(t, h)
+	paths := overloaded(t, h, nullArrows)
+	for _, p := range paths {
+		if _, _, err := p.authz.History(ctx, behind, rbac.MaxHistory); err != nil {
+			t.Errorf("on search_path %s, History from a cursor: %v", p.name, err)
+		}
+	}
+	before := dbNow(t, h)
+	n, err := rbac.PruneHistory(ctx, paths[0].pool, before, through)
+	if err != nil || n != 8 {
+		t.Fatalf("on search_path %s, PruneHistory = %d, %v", paths[0].name, n, err)
+	}
+	for _, p := range paths {
+		// Again, which reads where the last prune of the same time and cursor stopped.
+		if n, err := rbac.PruneHistory(ctx, p.pool, before, through); err != nil || n != 0 {
+			t.Errorf("on search_path %s, PruneHistory again = %d, %v", p.name, n, err)
+		}
+		if _, _, err := p.authz.History(ctx, behind, rbac.MaxHistory); !errors.Is(err, rbac.ErrInvalid) || !strings.Contains(err.Error(), "a prune deleted records after the cursor") {
+			t.Errorf("on search_path %s, History from before what a prune deleted: %v", p.name, err)
+		}
+		read := func(*rbac.Authorizer) error { return nil }
+		if err := p.authz.AsOf(ctx, "t1", early, read); !errors.Is(err, rbac.ErrInvalid) || !strings.Contains(err.Error(), "pruned past the time") {
+			t.Errorf("on search_path %s, AsOf before the prune's time: %v", p.name, err)
+		}
+		if err := p.authz.AsOf(ctx, "t1", dbNow(t, h), read); err != nil {
+			t.Errorf("on search_path %s, AsOf now: %v", p.name, err)
+		}
+	}
+}
+
+// Filter's condition compares the host's tenant column, and a row's own key, by pg_catalog's `=`:
+// of a column of another type than text, as varchar or a domain over text, pg_catalog has no `=`
+// exact in its types, so one a schema on the host's search_path holds, after pg_catalog too, was
+// taken, ran in the host's query as its role, and, answering false, had the condition keep no row.
+func TestFiltersHostColumnsAreComparedByPgCatalogsEqualsWhateverTheSearchPathHolds(t *testing.T) {
+	for _, c := range []struct{ name, answer string }{
+		{"answering false", `SELECT false`},
+		{"running SQL of its own", `INSERT INTO %[1]s.calls VALUES (1); SELECT $1::text OPERATOR(pg_catalog.=) $2::text`},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := setup(t)
+			ctx := t.Context()
+			u := h.as(t, "u")
+			h.seed(t, grant(cluster.Scope(), "cluster.login", rbac.User, "u"))
+			other := rbac.Resource{Tenant: "t2", Type: "cluster", ID: "c1"}
+			if _, err := h.pool.Exec(ctx, `CREATE DOMAIN host_tenant AS text`); err != nil {
+				t.Fatal(err)
+			}
+			for _, typ := range []string{"varchar", "host_tenant"} {
+				if _, err := h.pool.Exec(ctx, `CREATE TABLE clusters_`+typ+` (tenant `+typ+` NOT NULL, id text NOT NULL, path text[] NOT NULL);
+					CREATE INDEX ON clusters_`+typ+` (tenant, id)`); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := h.pool.Exec(ctx, `INSERT INTO clusters_`+typ+` VALUES ('t1', 'c1', $1), ('t2', 'c1', $2)`, h.path(t, cluster), h.path(t, other)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			defs := []string{`CREATE TABLE %[1]s.calls (n int)`}
+			for _, typ := range []string{"varchar", "host_tenant"} {
+				defs = append(defs, `CREATE FUNCTION %[1]s.eq_`+typ+`(`+typ+`, `+typ+`) RETURNS boolean VOLATILE LANGUAGE sql AS $f$`+c.answer+`$f$;
+					CREATE OPERATOR %[1]s.= (LEFTARG = `+typ+`, RIGHTARG = `+typ+`, FUNCTION = %[1]s.eq_`+typ+`)`)
+			}
+			paths := overloaded(t, h, defs...)
+			for _, p := range paths {
+				pred, err := p.authz.Filter(ctx, u, login, "t1", "cluster", rbac.Columns{Tenant: "tenant", Path: "path"}, 1)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, typ := range []string{"varchar", "host_tenant"} {
+					var where, column []string
+					rows, err := p.pool.Query(ctx, `SELECT tenant || '/' || id FROM clusters_`+typ+` WHERE `+pred.SQL+` ORDER BY 1`, pred.Args...)
+					if err == nil {
+						where, err = pgx.CollectRows(rows, pgx.RowTo[string])
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+					rows, err = p.pool.Query(ctx, `SELECT tenant || '/' || id, `+pred.SQL+` FROM clusters_`+typ+` ORDER BY 1`, pred.Args...)
+					if err != nil {
+						t.Fatal(err)
+					}
+					var row string
+					var kept *bool
+					if _, err := pgx.ForEachRow(rows, []any{&row, &kept}, func() error {
+						if kept != nil && *kept {
+							column = append(column, row)
+						}
+						return nil
+					}); err != nil {
+						t.Fatal(err)
+					}
+					if !slices.Equal(where, []string{"t1/c1"}) || !slices.Equal(column, []string{"t1/c1"}) {
+						t.Errorf("on search_path %s, a tenant column of %s: the condition keeps %q in WHERE and %q as a column, not t1/c1", p.name, typ, where, column)
+					}
+				}
+			}
+			var n int
+			if err := h.pool.QueryRow(ctx, `SELECT count(*) FROM `+pgx.Identifier{currentSchema(t, h) + "_overloads", "calls"}.Sanitize()).Scan(&n); err != nil {
+				t.Fatal(err)
+			}
+			if n != 0 {
+				t.Errorf("the host's query ran an = of the search_path %d times", n)
+			}
+		})
+	}
+}
+
+// A row's own key is looked up among the denies on resources of the type by pg_catalog's `=`: of a
+// path column of varchar[], which Filter reads by its keys past the bound on containers, an `=` of
+// varchar and text in a schema on the host's search_path was taken, and, answering false, had the
+// condition keep a resource a deny on it denies.
+func TestFiltersOwnKeyIsComparedByPgCatalogsEqualsWhateverTheSearchPathHolds(t *testing.T) {
+	rbac.SetMaxContainerOverlap(t, 0)
+	h, guardian := guarded(t)
+	ctx := t.Context()
+	u := h.as(t, "u")
+	h.seed(t, grant(workspace.Scope(), "cluster.login", rbac.User, "u"))
+	second := rbac.Resource{Tenant: "t1", Type: "cluster", ID: "c2", Ancestors: cluster.Ancestors}
+	if _, err := h.pool.Exec(ctx, `CREATE TABLE clusters (tenant text NOT NULL, id text NOT NULL, path varchar[] NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.pool.Exec(ctx, `INSERT INTO clusters VALUES ('t1', 'c1', $1), ('t1', 'c2', $2)`, h.path(t, cluster), h.path(t, second)); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.authz.SetDeny(ctx, guardian, cluster, rbac.Deny{ID: "d", Principals: []rbac.Principal{u.Principal}, Permissions: []rbac.Permission{login}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range overloaded(t, h, `CREATE FUNCTION %[1]s.never(varchar, text) RETURNS boolean IMMUTABLE LANGUAGE sql RETURN false;
+		CREATE OPERATOR %[1]s.= (LEFTARG = varchar, RIGHTARG = text, FUNCTION = %[1]s.never)`) {
+		pred, err := p.authz.Filter(ctx, u, login, "t1", "cluster", rbac.Columns{Tenant: "tenant", Path: "path"}, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if where, column := keptBy(t, p, pred); !slices.Equal(where, []string{"c2"}) || !slices.Equal(column, []string{"c2"}) {
+			t.Errorf("on search_path %s, the condition keeps %q in WHERE and %q as a column, not c2, which no deny denies", p.name, where, column)
+		}
 	}
 }
