@@ -232,7 +232,7 @@ func givingSQL(builtin, tenant, perm, resourceType string, custom bool, ids stri
 	if alone {
 		where += " AND " + tenantAloneSQL("cr.resource_types")
 	}
-	return fmt.Sprintf(`(%s::text[] || ARRAY(%s))`, builtin, byKey(ids, "rbac_roles cr", "cr.id", "cr.id", where))
+	return fmt.Sprintf(`(%s::text[] OPERATOR(pg_catalog.||) ARRAY(%s))`, builtin, byKey(ids, "rbac_roles cr", "cr.id", "cr.id", where))
 }
 
 // givingCustomSQL is SQL for an array of the custom roles of a tenant giving perm on a resource type
@@ -266,7 +266,7 @@ func givingCustomSQL(custom bool, tenant, perm, resourceType, principal string) 
 	// One step past the last it keeps tells a principal holding more from one holding that many.
 	return fmt.Sprintf(`(WITH RECURSIVE held(principal, tenant, role, n) AS ((SELECT f.*, 1 FROM (%[1]s) f)
 		  UNION ALL SELECT x.*, h.n + 1 FROM held h CROSS JOIN LATERAL (%[2]s) x WHERE %[3]s AND h.n <= %[7]d)
-		SELECT CASE WHEN count(*) <= %[7]d THEN coalesce(array_agg(cr.id) FILTER (WHERE cr.id IS NOT NULL), '{}') END
+		SELECT CASE WHEN pg_catalog.count(*) <= %[7]d THEN coalesce(pg_catalog.array_agg(cr.id) FILTER (WHERE cr.id IS NOT NULL), '{}') END
 		FROM held h LEFT JOIN LATERAL (SELECT cr.id FROM rbac_roles cr WHERE cr.tenant = %[4]s::text AND cr.id = h.role
 		  AND %[5]s::text = ANY(cr.permissions) AND %[6]s::text = ANY(cr.resource_types) OFFSET 0) cr ON true WHERE %[3]s)`,
 		next(fmt.Sprintf(">= (%s, %s::text, 'custom.')", principal, tenant)), next("> (h.principal, h.tenant, h.role)"), mine, tenant, perm, resourceType,
@@ -315,7 +315,7 @@ func (a *Authorizer) broadArgs(ctx context.Context, q DB, tenant string, p Permi
 	// in a large one as a thousand or more, and EXISTS, planned for the first, read every tenant's
 	// memberships to find it.
 	if identity != "" {
-		in = `ARRAY(SELECT k FROM unnest($5::text[]) AS c(k) WHERE k NOT LIKE 'members:%' OR EXISTS (SELECT FROM rbac_memberships
+		in = `ARRAY(SELECT k FROM pg_catalog.unnest($5::text[]) AS c(k) WHERE k NOT LIKE 'members:%' OR EXISTS (SELECT FROM rbac_memberships
 			WHERE tenant = $1 AND principal = (SELECT $6::text) AND (expires_at IS NULL OR expires_at > $7) AND NOT guest AND NOT suspended))`
 		args = append(args, identity, now)
 	}
@@ -326,7 +326,7 @@ func (a *Authorizer) broadArgs(ctx context.Context, q DB, tenant string, p Permi
 	named := func(grants string) string {
 		return byKey(namedCustom(grants), "rbac_roles", "id", roleColumns, "tenant = $1 AND $2::text = ANY(permissions) AND $3::text = ANY(resource_types)")
 	}
-	from := `SELECT g.role FROM unnest(` + in + `) AS b(k) CROSS JOIN LATERAL (`
+	from := `SELECT g.role FROM pg_catalog.unnest(` + in + `) AS b(k) CROSS JOIN LATERAL (`
 	sql := `SELECT ` + roleColumns + ` FROM (` + named(from+grants("b.k")+`) g`) + `) r ORDER BY id`
 	if few != nil {
 		// A principal holding more than few reads is told by a row of no id, which no role has.
@@ -448,9 +448,12 @@ func canonical(r RoleDefinition) RoleDefinition {
 // canonicalSQL is SQL for the stored list col as canonical lists are: sorted byte by byte and
 // without repeats. A change writing a canonical list compares the stored one so, as one stored
 // around the package in another order, or with a repeat, is the same: written again as it is, it
-// changes nothing.
+// changes nothing. It compares it by pg_catalog's `<>`, named, not in a row IS DISTINCT FROM, which
+// compares each column by the `=` the search_path finds: for an array that is pg_catalog's of any
+// array, and an overload of the array's own type in any schema on the path, as `=(text[], text[])`,
+// would be taken over it, and could have a change written as no change.
 func canonicalSQL(col string) string {
-	return `ARRAY(SELECT e FROM unnest(` + col + `) AS l(e) GROUP BY e ORDER BY e COLLATE "C")`
+	return `ARRAY(SELECT e FROM pg_catalog.unnest(` + col + `) AS l(e) GROUP BY e ORDER BY e COLLATE "C")`
 }
 
 // SetRole creates a custom role in a tenant, or replaces one, as actor; grants of a replaced
@@ -644,11 +647,12 @@ func (a *Authorizer) SetRole(ctx context.Context, actor Subject, tenant string, 
 			ON CONFLICT (tenant, id) DO UPDATE SET name = EXCLUDED.name, description = EXCLUDED.description,
 			  permissions = EXCLUDED.permissions, resource_types = EXCLUDED.resource_types,
 			  privileged = EXCLUDED.privileged, public = EXCLUDED.public,
-			  grantable_roles = EXCLUDED.grantable_roles, updated_by = EXCLUDED.updated_by, updated_at = now()
-			WHERE (rbac_roles.name, rbac_roles.description, `+canonicalSQL("rbac_roles.permissions")+`, `+canonicalSQL("rbac_roles.resource_types")+`,
-			  rbac_roles.privileged, rbac_roles.public, `+canonicalSQL("rbac_roles.grantable_roles")+`) IS DISTINCT FROM
-			  (EXCLUDED.name, EXCLUDED.description, EXCLUDED.permissions, EXCLUDED.resource_types,
-			  EXCLUDED.privileged, EXCLUDED.public, EXCLUDED.grantable_roles)
+			  grantable_roles = EXCLUDED.grantable_roles, updated_by = EXCLUDED.updated_by, updated_at = pg_catalog.now()
+			WHERE (rbac_roles.name, rbac_roles.description, rbac_roles.privileged, rbac_roles.public) IS DISTINCT FROM
+			  (EXCLUDED.name, EXCLUDED.description, EXCLUDED.privileged, EXCLUDED.public)
+			  OR `+canonicalSQL("rbac_roles.permissions")+` OPERATOR(pg_catalog.<>) EXCLUDED.permissions
+			  OR `+canonicalSQL("rbac_roles.resource_types")+` OPERATOR(pg_catalog.<>) EXCLUDED.resource_types
+			  OR `+canonicalSQL("rbac_roles.grantable_roles")+` OPERATOR(pg_catalog.<>) EXCLUDED.grantable_roles
 			RETURNING true`,
 			tenant, r.ID, r.Name, r.Description, perms, r.ResourceTypes, r.Privileged, r.Public, grantable, actorKey(actor.Principal))
 		if err != nil || !written {
@@ -1841,10 +1845,10 @@ const everyCustomRole = "rbac_roles WHERE tenant = $1"
 // The ids it starts from are collated as the column is, as both terms of a recursive query must be.
 func listingSQL(named string) string {
 	return `listing AS (
-		  SELECT k COLLATE "C" AS id FROM unnest(` + named + `::text[]) AS keyed(k)
+		  SELECT k COLLATE "C" AS id FROM pg_catalog.unnest(` + named + `::text[]) AS keyed(k)
 		  UNION
 		  SELECT g.k FROM listing l CROSS JOIN LATERAL (
-		    SELECT unnest(grantable_roles) AS k FROM rbac_roles WHERE tenant = $1 AND id = l.id OFFSET 0) g
+		    SELECT pg_catalog.unnest(grantable_roles) AS k FROM rbac_roles WHERE tenant = $1 AND id = l.id OFFSET 0) g
 		), listed AS (
 		  ` + byKey(namedCustom("SELECT id AS role FROM listing UNION ALL SELECT role FROM held"), "rbac_roles", "id", roleColumns, "tenant = $1") + `
 		)`
@@ -2150,7 +2154,7 @@ func forTenantAlone(types []string) bool {
 // tenantAloneSQL is SQL for whether a custom role's stored types, col, are the tenant's alone, of
 // which current reads a role giving label values or powers to release only where they are.
 func tenantAloneSQL(col string) string {
-	return fmt.Sprintf(`(%[1]s <@ ARRAY['%[2]s'] AND '%[2]s' = ANY(%[1]s))`, col, TenantScope)
+	return fmt.Sprintf(`(%[1]s OPERATOR(pg_catalog.<@) ARRAY['%[2]s'] AND '%[2]s' = ANY(%[1]s))`, col, TenantScope)
 }
 
 // customGives reports whether a custom role can give p on a resource type: only a permission

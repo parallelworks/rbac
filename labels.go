@@ -604,8 +604,8 @@ func (a *Authorizer) labelPermissions(ps []Permission) map[Permission]bool {
 // another that differs only in case or punctuation. No index on col serves it: a GIN index finds
 // the rows whose values are all allowed only by reading every row, as nearly every one's are.
 func (h Holding) labelColumn(col string, arg func(int) string, first int) (string, []any) {
-	keys := func(i int) string { return "SELECT unnest(" + arg(first+i) + "::text[])" }
-	anyOf := func(i int) string { return keyedWith("jsonb_exists_any", col, keys(i)) }
+	keys := func(i int) string { return "SELECT pg_catalog.unnest(" + arg(first+i) + "::text[])" }
+	anyOf := func(i int) string { return keyedWith("pg_catalog.jsonb_exists_any", col, keys(i)) }
 	// Empty, never nil, which pgx would send as NULL, and a lookup in NULL keeps no row.
 	allowed := []string{}
 	var clauses []string
@@ -640,7 +640,7 @@ func (h Holding) labelColumn(col string, arg func(int) string, first int) (strin
 	args[0] = allowed
 	// A lookup passes over a NULL value, which no holding allows, so it is looked up as '', which
 	// no dimension declares. Of a NULL column, it is NULL, as the column's test was.
-	every := keyedWith("jsonb_exists_all", "array_replace("+col+", NULL, '')", keys(0))
+	every := keyedWith("pg_catalog.jsonb_exists_all", "pg_catalog.array_replace("+col+", NULL, '')", keys(0))
 	return "(" + strings.Join(append([]string{every}, clauses...), " AND ") + ")", args
 }
 

@@ -246,9 +246,9 @@ func (a *Authorizer) SetMemberships(ctx context.Context, actor Principal, tenant
 		// Its end is tested as no index holds it, so a plan made by statistics from a near-empty table
 		// can't read the ended memberships of every tenant by the index of expiries for those.
 		leaving := lockedAnyOf("rbac_members", "ctid", placeOrder, byKeys("rbac_members", "ctid", placeOrder, "principal", `(
-			  ARRAY(SELECT m.principal FROM unnest($2::text[]) AS k CROSS JOIN LATERAL (SELECT principal FROM rbac_memberships
+			  ARRAY(SELECT m.principal FROM pg_catalog.unnest($2::text[]) AS k CROSS JOIN LATERAL (SELECT principal FROM rbac_memberships
 			    WHERE tenant = $1 AND principal = k AND coalesce(expires_at, 'infinity') <= $3 OFFSET 0) m)
-			  || ARRAY(SELECT k FROM unnest($2::text[]) AS k WHERE NOT EXISTS (SELECT FROM rbac_memberships WHERE tenant = $1 AND principal = k OFFSET 0)))`))
+			  OPERATOR(pg_catalog.||) ARRAY(SELECT k FROM pg_catalog.unnest($2::text[]) AS k WHERE NOT EXISTS (SELECT FROM rbac_memberships WHERE tenant = $1 AND principal = k OFFSET 0)))`))
 		// The places of the memberships that had ended at the time the change picks what it holds by
 		// (earlier) are held before it reads the time it decides at, as are the activations resting on
 		// a membership it makes end: a wait for them would leave the time behind. Not those of every
@@ -264,7 +264,7 @@ func (a *Authorizer) SetMemberships(ctx context.Context, actor Principal, tenant
 		// Each membership locked by its key, in order, as lockedInOrder locks rows.
 		was := a.clock.earlier()
 		if err := a.byIndexes(ctx, tx,
-			stmt(nil, `SELECT FROM (SELECT DISTINCT k COLLATE "C" AS k FROM unnest($2::text[]) AS k ORDER BY 1) k
+			stmt(nil, `SELECT FROM (SELECT DISTINCT k COLLATE "C" AS k FROM pg_catalog.unnest($2::text[]) AS k ORDER BY 1) k
 				CROSS JOIN LATERAL (SELECT FROM rbac_memberships WHERE tenant = $1 AND principal = k.k FOR UPDATE) m`, tenant, keys),
 			stmt(nil, `SELECT FROM rbac_members WHERE `+leaving, tenant, keys, was),
 		); err != nil {
@@ -303,7 +303,7 @@ func (a *Authorizer) SetMemberships(ctx context.Context, actor Principal, tenant
 			  source = EXCLUDED.source, expires_at = EXCLUDED.expires_at, note = EXCLUDED.note,
 			  created_by = CASE WHEN m.expires_at <= $10 THEN EXCLUDED.created_by ELSE m.created_by END,
 			  created_at = CASE WHEN m.expires_at <= $10 THEN EXCLUDED.created_at ELSE m.created_at END,
-			  updated_by = EXCLUDED.updated_by, updated_at = now()
+			  updated_by = EXCLUDED.updated_by, updated_at = pg_catalog.now()
 			WHERE (m.guest, m.suspended, m.source, m.expires_at, m.note)
 			  IS DISTINCT FROM (EXCLUDED.guest, EXCLUDED.suspended, EXCLUDED.source, EXCLUDED.expires_at, EXCLUDED.note)
 			RETURNING `+membershipColumns,
@@ -333,7 +333,7 @@ func (a *Authorizer) SetMemberships(ctx context.Context, actor Principal, tenant
 func widening(ctx context.Context, tx pgx.Tx, tenant string, set []Membership, keys []string, at time.Time) ([]string, error) {
 	// Each key's membership is looked up on its own: as a join, a generic plan, costing the tenant's
 	// memberships by averages, reads every one. OFFSET 0 keeps the planner from making it one.
-	rows, err := queryByIndexes(ctx, tx, `SELECT m.principal, m.guest, m.suspended, m.expires_at FROM unnest($2::text[]) AS k
+	rows, err := queryByIndexes(ctx, tx, `SELECT m.principal, m.guest, m.suspended, m.expires_at FROM pg_catalog.unnest($2::text[]) AS k
 		CROSS JOIN LATERAL (SELECT principal, guest, suspended, expires_at FROM rbac_memberships
 		  WHERE tenant = $1 AND principal = k AND (expires_at IS NULL OR expires_at > $3) OFFSET 0) m`, tenant, keys, at)
 	if err != nil {
@@ -556,7 +556,7 @@ func (a *Authorizer) ImportGroups(ctx context.Context, actor Principal, tenant s
 		const tenants = "tenant = $1 AND source <> ALL($3::text[])"
 		owned := slices.Sorted(maps.Keys(a.owned))
 		identities, groups, err := endingPlaces(ctx, tx, `
-			SELECT m.principal FROM unnest($2::text[]) AS k(g) CROSS JOIN LATERAL (
+			SELECT m.principal FROM pg_catalog.unnest($2::text[]) AS k(g) CROSS JOIN LATERAL (
 			  SELECT principal FROM rbac_members WHERE `+tenants+` AND group_id = k.g
 			  ORDER BY principal, source FOR UPDATE) m`, tenant, taken, owned)
 		if err != nil {
@@ -613,7 +613,7 @@ func upsertGroups(ctx context.Context, tx pgx.Tx, tenant string, actor Principal
 		INSERT INTO rbac_groups AS g (tenant, id, name, description, source, created_by, updated_by)
 		SELECT $1, i, n, d, s, $6, $6 FROM unnest($2::text[], $3::text[], $4::text[], $5::text[]) AS t(i, n, d, s)
 		ON CONFLICT (tenant, id) DO UPDATE SET name = EXCLUDED.name, description = EXCLUDED.description,
-		  source = EXCLUDED.source, updated_by = EXCLUDED.updated_by, updated_at = now()
+		  source = EXCLUDED.source, updated_by = EXCLUDED.updated_by, updated_at = pg_catalog.now()
 		WHERE (g.name, g.description, g.source) IS DISTINCT FROM (EXCLUDED.name, EXCLUDED.description, EXCLUDED.source)
 		RETURNING `+groupColumns,
 		tenant, ids, names, descriptions, sources, actorKey(actor))
@@ -1032,7 +1032,7 @@ func (a *Authorizer) removeGroups(ctx context.Context, tx pgx.Tx, tenant string,
 			// id: one naming only them denies no one, and goes. Each found by the keys it names, so it
 			// names one of them: none of them is empty.
 			removing(a, "rbac_denies", denyColumns, collectDenies, &named,
-				naming("principals", "$2")+" AND principals <@ $2::text[]", tenant, principals),
+				naming("principals", "$2")+" AND principals OPERATOR(pg_catalog.<@) $2::text[]", tenant, principals),
 			unexempting(tenant, actor, principals, true, nil, &e.Denies),
 			removing(a, "rbac_members", memberColumns, collectMembers, &e.Left,
 				lockedByKeys("rbac_members", "ctid", placeOrder, "group_id", "principal"), tenant, ids, principals),
@@ -1090,7 +1090,7 @@ func seekBy(keys, table, col, cols, where string) string {
 	if !ok {
 		return byKey(keys, table, col, cols, where)
 	}
-	return fmt.Sprintf(`SELECT r.* FROM unnest(%[1]s::text[]) AS keyed(k) CROSS JOIN LATERAL (
+	return fmt.Sprintf(`SELECT r.* FROM pg_catalog.unnest(%[1]s::text[]) AS keyed(k) CROSS JOIN LATERAL (
 		SELECT %[4]s FROM %[2]s WHERE (%[5]s) AND %[3]s = keyed.k ORDER BY %[6]s) r`, keys, table, col, cols, where, order)
 }
 
@@ -1483,7 +1483,7 @@ func (a *Authorizer) join(ctx context.Context, tx pgx.Tx, tenant string, actor P
 		ON CONFLICT (tenant, group_id, principal, source) DO UPDATE SET expires_at = EXCLUDED.expires_at, note = EXCLUDED.note,
 		  created_by = CASE WHEN m.expires_at <= $9 THEN EXCLUDED.created_by ELSE m.created_by END,
 		  created_at = CASE WHEN m.expires_at <= $9 THEN EXCLUDED.created_at ELSE m.created_at END,
-		  updated_by = EXCLUDED.updated_by, updated_at = now()
+		  updated_by = EXCLUDED.updated_by, updated_at = pg_catalog.now()
 		WHERE (m.expires_at, m.note) IS DISTINCT FROM (EXCLUDED.expires_at, EXCLUDED.note)
 		RETURNING `+memberColumns,
 		tenant, ids, kinds, pids, sources, expires, notes, actorKey(actor), now)); err != nil {
@@ -1532,7 +1532,7 @@ func (a *Authorizer) groupsBounded(ctx context.Context, tx pgx.Tx, tenant string
 	}, `
 		SELECT t.p, t.s FROM (SELECT DISTINCT p, CASE WHEN s = ANY($4::text[]) THEN s ELSE '' END
 		  FROM unnest($2::text[], $3::text[]) AS u(p, s)) AS t(p, s) CROSS JOIN LATERAL (
-		  SELECT count(DISTINCT group_id) AS n FROM (SELECT group_id FROM rbac_members WHERE tenant = $1 AND principal = t.p
+		  SELECT pg_catalog.count(DISTINCT group_id) AS n FROM (SELECT group_id FROM rbac_members WHERE tenant = $1 AND principal = t.p
 		    AND (expires_at IS NULL OR expires_at > $5)
 		    AND CASE WHEN t.s = '' THEN (source = ANY($4::text[])) IS NOT TRUE ELSE source = t.s END OFFSET 0) p) m
 		WHERE m.n > $6
@@ -1572,7 +1572,7 @@ func (a *Authorizer) placesBounded(ctx context.Context, tx pgx.Tx, tenant string
 		return err
 	}, `
 		SELECT t.g, t.p FROM (SELECT DISTINCT * FROM unnest($2::text[], $3::text[])) AS t(g, p) CROSS JOIN LATERAL (
-		  SELECT count(*) AS n FROM rbac_members WHERE tenant = $1 AND group_id = t.g AND principal = t.p
+		  SELECT pg_catalog.count(*) AS n FROM rbac_members WHERE tenant = $1 AND group_id = t.g AND principal = t.p
 		    AND (source = ANY($4::text[])) IS NOT TRUE AND (expires_at IS NULL OR expires_at > $5)) m
 		WHERE m.n > $6
 		ORDER BY t.g COLLATE "C", t.p COLLATE "C"`,
@@ -1898,7 +1898,7 @@ func (a *Authorizer) reachOf(ctx context.Context, q DB, tenant string, add, remo
 		return err
 	}, `
 		WITH RECURSIVE up(root, id) AS (
-		  SELECT g, g COLLATE "C" FROM unnest($2::text[]) AS g
+		  SELECT g, g COLLATE "C" FROM pg_catalog.unnest($2::text[]) AS g
 		  UNION
 		  SELECT u.root, m.group_id FROM up u `+groupsAbove("u.id", "$3", "group_id")+`
 		)
@@ -2031,7 +2031,7 @@ func (a *Authorizer) activationsLeaving(ctx context.Context, q DB, tenant string
 		return err
 	}, `
 		WITH RECURSIVE `+insideSQL("$3", "$5", "NULL", false)+`, holders(member, k) AS (
-		  SELECT k, k COLLATE "C" FROM unnest($2::text[]) AS k
+		  SELECT k, k COLLATE "C" FROM pg_catalog.unnest($2::text[]) AS k
 		  UNION ALL SELECT 'group:' || root, principal FROM inside
 		)
 		SELECT DISTINCT h.member, a.scope_type, a.scope_id, a.activated_through FROM (`+byKey("ARRAY(SELECT DISTINCT k FROM holders)",
@@ -2053,7 +2053,7 @@ func naming(col, keys string) string { return namingIn("$1", col, keys) }
 
 // namingIn is naming in the tenant SQL gives, as text.
 func namingIn(tenant, col, keys string) string {
-	return fmt.Sprintf("rbac_tenant_keys(tenant, %s) && (SELECT rbac_tenant_keys(%s, %s::text[]))", col, tenant, keys)
+	return fmt.Sprintf("rbac_tenant_keys(tenant, %s) OPERATOR(pg_catalog.&&) (SELECT rbac_tenant_keys(%s, %s::text[]))", col, tenant, keys)
 }
 
 // nested is each group's up extended over the groups add nests in others, as the change will store
@@ -2701,7 +2701,7 @@ func (a *Authorizer) grantsDenied(ctx context.Context, q DB, tenant string, acto
 // grantsDeniedSQL is SQL selecting, each once, the permissions of the denies in the tenant $1 that
 // list a power to change grants and bind a subject, by the keys keysSQL defines.
 func grantsDeniedSQL() string {
-	return `SELECT DISTINCT p FROM rbac_denies d CROSS JOIN LATERAL unnest(d.permissions) AS p
+	return `SELECT DISTINCT p FROM rbac_denies d CROSS JOIN LATERAL pg_catalog.unnest(d.permissions) AS p
 		WHERE ` + naming("d.principals", "ARRAY(SELECT k FROM bound)") + ` AND rbac_changes_grants(d.permissions)
 		  AND NOT ` + keyed("d.exempt", "SELECT k FROM exempted")
 }
@@ -3046,9 +3046,9 @@ func (a *Authorizer) storedWhole(s Scope) error {
 func (a *Authorizer) membersCanJoin(ctx context.Context, tx pgx.Tx, tenant string, groups, identities []string) error {
 	var missing []string
 	if err := a.byIndexes(ctx, tx, stmt(collecting(&missing, collectStrings), `
-		SELECT 'group ' || g FROM unnest($2::text[]) AS g WHERE NOT EXISTS (SELECT FROM rbac_groups WHERE tenant = $1 AND id = g OFFSET 0)
+		SELECT 'group ' || g FROM pg_catalog.unnest($2::text[]) AS g WHERE NOT EXISTS (SELECT FROM rbac_groups WHERE tenant = $1 AND id = g OFFSET 0)
 		UNION ALL
-		SELECT 'identity ' || p FROM unnest($3::text[]) AS p WHERE NOT EXISTS (
+		SELECT 'identity ' || p FROM pg_catalog.unnest($3::text[]) AS p WHERE NOT EXISTS (
 		  SELECT FROM rbac_memberships WHERE tenant = $1 AND principal = p AND (expires_at IS NULL OR expires_at > $4) OFFSET 0)
 		ORDER BY 1`, tenant, groups, identities, a.cfg.Now())); err != nil {
 		return err
@@ -3080,7 +3080,7 @@ func (a *Authorizer) holdJoining(ctx context.Context, tx pgx.Tx, tenant string, 
 	if len(identities) == 0 {
 		return nil
 	}
-	return a.byIndexes(ctx, tx, stmt(nil, `SELECT FROM unnest($2::text[]) AS p WHERE EXISTS (
+	return a.byIndexes(ctx, tx, stmt(nil, `SELECT FROM pg_catalog.unnest($2::text[]) AS p WHERE EXISTS (
 		  SELECT FROM rbac_memberships WHERE tenant = $1 AND principal = p AND (expires_at IS NULL OR expires_at > $3) FOR KEY SHARE)`,
 		tenant, slices.Sorted(maps.Keys(identities)), a.clock.earlier()))
 }
@@ -3135,7 +3135,7 @@ var nestingDepths = `
 	  SELECT m.group_id, u.depth + 1 FROM up u ` + groupsAbove("u.id", "$4", "group_id") + `
 	  WHERE u.depth <= $5
 	)
-	SELECT (SELECT max(depth) FROM down), (SELECT max(depth) FROM up), EXISTS (SELECT FROM down WHERE id = $2)`
+	SELECT (SELECT pg_catalog.max(depth) FROM down), (SELECT pg_catalog.max(depth) FROM up), EXISTS (SELECT FROM down WHERE id = $2)`
 
 // DeleteMembers removes members from a tenant's groups, each by its group, principal and source,
 // as actor: the host's own write, as for a directory it syncs from, without the checks ChangeMembers
@@ -3282,10 +3282,12 @@ func (a *Authorizer) Members(ctx context.Context, tenant, group string) (_ []Mem
 	// ended, are looked up each by its key (inTenant): looking each up so, a group of 20,000 read
 	// 80,000 pages of memberships that fill 900. As of a time each is looked up by its key alone, as
 	// joined to the members there by history's statistics, a plan can read every membership in the
-	// tenant again for each (standingSQL).
+	// tenant again for each (standingSQL). Each argument names its type, as insideWith's do: an
+	// untyped NULL had an overload of text a schema on the search_path holds list members whose
+	// memberships ended.
 	in := inTenant("m.principal", "$3")
 	if a.history == "" {
-		in = `m.principal IN (SELECT principal COLLATE "C" FROM rbac_group_members($1, ARRAY[$2::text], $3, NULL, true)) OR ` + in
+		in = `m.principal IN (SELECT principal COLLATE "C" FROM rbac_group_members($1::text, ARRAY[$2::text], $3::timestamptz, NULL::text[], true)) OR ` + in
 	}
 	rows, err := a.queryIndexed(ctx, a.db, `SELECT `+memberColumns+` FROM rbac_members m
 		WHERE tenant = $1 AND group_id = $2 AND (expires_at IS NULL OR expires_at > $3)
@@ -3388,8 +3390,8 @@ func groupsExist(ctx context.Context, q DB, tenant string, keys []string) error 
 		return nil
 	}
 	var missing []string
-	if err := byIndexes(ctx, q, stmt(collecting(&missing, collectStrings), `SELECT k FROM unnest($2::text[]) AS k
-		WHERE NOT EXISTS (SELECT FROM rbac_groups WHERE tenant = $1 AND id = substr(k, length('group:') + 1) OFFSET 0)
+	if err := byIndexes(ctx, q, stmt(collecting(&missing, collectStrings), `SELECT k FROM pg_catalog.unnest($2::text[]) AS k
+		WHERE NOT EXISTS (SELECT FROM rbac_groups WHERE tenant = $1 AND id = pg_catalog.substr(k, pg_catalog.length('group:') + 1) OFFSET 0)
 		ORDER BY k LIMIT 1`, tenant, keys)); err != nil || len(missing) == 0 {
 		return err
 	}

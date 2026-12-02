@@ -134,9 +134,9 @@ func (a *Authorizer) SetEligibility(ctx context.Context, actor Subject, on Resou
 			  expires_at = EXCLUDED.expires_at, requires = EXCLUDED.requires, approvers = EXCLUDED.approvers, note = EXCLUDED.note,
 			  created_by = CASE WHEN rbac_eligibilities.expires_at <= $13 THEN EXCLUDED.created_by ELSE rbac_eligibilities.created_by END,
 			  created_at = CASE WHEN rbac_eligibilities.expires_at <= $13 THEN EXCLUDED.created_at ELSE rbac_eligibilities.created_at END
-			WHERE (rbac_eligibilities.max_seconds, rbac_eligibilities.expires_at, rbac_eligibilities.requires,
-			  `+canonicalSQL("rbac_eligibilities.approvers")+`, rbac_eligibilities.note)
-			  IS DISTINCT FROM (EXCLUDED.max_seconds, EXCLUDED.expires_at, EXCLUDED.requires, EXCLUDED.approvers, EXCLUDED.note)
+			WHERE (rbac_eligibilities.max_seconds, rbac_eligibilities.expires_at, rbac_eligibilities.requires, rbac_eligibilities.note)
+			  IS DISTINCT FROM (EXCLUDED.max_seconds, EXCLUDED.expires_at, EXCLUDED.requires, EXCLUDED.note)
+			  OR `+canonicalSQL("rbac_eligibilities.approvers")+` OPERATOR(pg_catalog.<>) EXCLUDED.approvers
 			RETURNING `+eligibilityColumns+`, EXISTS (SELECT FROM rbac_eligibilities o WHERE o.id = rbac_eligibilities.id
 			  AND (o.expires_at IS NULL OR o.expires_at > $13)
 			  AND coalesce(rbac_eligibilities.expires_at, 'infinity') <= coalesce(o.expires_at, 'infinity'))`,
@@ -170,7 +170,7 @@ func (a *Authorizer) requirementOf(ctx context.Context, tx pgx.Tx, tenant string
 		return "", nil
 	}
 	var requires string
-	err := a.queryRowIndexed(ctx, tx, `SELECT coalesce(max(requires), '') FROM rbac_eligibilities
+	err := a.queryRowIndexed(ctx, tx, `SELECT coalesce(pg_catalog.max(requires), '') FROM rbac_eligibilities
 		WHERE tenant = $1 AND principal = $2 AND scope = $3 AND role = $4 AND (expires_at IS NULL OR expires_at > $5)`,
 		tenant, e.Principal.key(), e.Scope.Key(), e.Role, a.cfg.Now()).Scan(&requires)
 	return requires, err
@@ -194,7 +194,7 @@ func (a *Authorizer) requirementsBounded(ctx context.Context, tx pgx.Tx, tenant 
 		return nil
 	}
 	var others []string
-	if err := a.planned(ctx, tx, seeking, into(&others), `SELECT coalesce(array_agg(DISTINCT requires), '{}') FROM (SELECT requires FROM rbac_eligibilities
+	if err := a.planned(ctx, tx, seeking, into(&others), `SELECT coalesce(pg_catalog.array_agg(DISTINCT requires), '{}') FROM (SELECT requires FROM rbac_eligibilities
 		WHERE (scope, role, tenant, principal) >= ($2, $3, $1, 'group:') AND (scope, role, tenant, principal) < ($2, $3, $1, 'group;')
 		  AND principal <> $4 AND requires <> '' AND (expires_at IS NULL OR expires_at > $5)
 		ORDER BY scope, role, tenant, principal) e`,
@@ -380,11 +380,11 @@ func (a *Authorizer) Activate(ctx context.Context, s Subject, on Resource, act A
 			  note, approved_by, created_by, updated_by, activated_through, eligibility_id)
 			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11, $13, $14)
 			ON CONFLICT (tenant, principal, scope, role) WHERE source = 'activation' DO UPDATE SET
-			  id = CASE WHEN g.expires_at > least($12, statement_timestamp()) THEN g.id ELSE gen_random_uuid() END,
-			  created_at = CASE WHEN g.expires_at > least($12, statement_timestamp()) THEN g.created_at ELSE now() END,
+			  id = CASE WHEN g.expires_at > least($12, pg_catalog.statement_timestamp()) THEN g.id ELSE pg_catalog.gen_random_uuid() END,
+			  created_at = CASE WHEN g.expires_at > least($12, pg_catalog.statement_timestamp()) THEN g.created_at ELSE pg_catalog.now() END,
 			  expires_at = EXCLUDED.expires_at, note = EXCLUDED.note, approved_by = EXCLUDED.approved_by,
 			  activated_through = EXCLUDED.activated_through, eligibility_id = EXCLUDED.eligibility_id,
-			  updated_by = EXCLUDED.updated_by, updated_at = now()
+			  updated_by = EXCLUDED.updated_by, updated_at = pg_catalog.now()
 			WHERE g.expires_at <= $12 OR g.expires_at < EXCLUDED.expires_at
 			RETURNING `+grantColumns,
 			on.Tenant, scope.Type, scope.ID, s.Principal.Kind, s.Principal.ID, act.Role, SourceActivation, b.ExpiresAt,
@@ -485,16 +485,16 @@ var holdSQL = `WITH RECURSIVE ` + keysSQL("$1::text", "$2::text", "$3") + `, hel
 	  SELECT coalesce(expires_at, 'infinity') AS ends FROM rbac_memberships WHERE tenant = $1 AND principal = $2 AND NOT suspended
 	    AND (expires_at IS NULL OR expires_at >= $4)
 	), up(id, ends) AS (
-	  SELECT h.group_id, max(least(s.ends, h.expires_at)) FROM standing s
+	  SELECT h.group_id, pg_catalog.max(least(s.ends, h.expires_at)) FROM standing s
 	  JOIN held h ON h.principal = $2 AND (h.expires_at IS NULL OR h.expires_at >= $4)
 	  GROUP BY h.group_id
 	  UNION
-	  SELECT DISTINCT h.group_id, max(least(u.ends, h.expires_at)) OVER (PARTITION BY h.group_id)
+	  SELECT DISTINCT h.group_id, pg_catalog.max(least(u.ends, h.expires_at)) OVER (PARTITION BY h.group_id)
 	  FROM up u JOIN held h ON h.principal = 'group:' || u.id AND (h.expires_at IS NULL OR h.expires_at >= $4)
 	), reached(k, ends) AS (
 	  SELECT $2 COLLATE "C", ends FROM standing UNION ALL SELECT 'group:' || id, ends FROM up
 	)
-	SELECT k, nullif(max(ends), 'infinity') FROM reached GROUP BY k`
+	SELECT k, nullif(pg_catalog.max(ends), 'infinity') FROM reached GROUP BY k`
 
 // holdPlaces holds, in tx, until it commits, the places in groups s can rest an activation on in the
 // tenant at now, its identity's and its groups', through those they are in, each key's found on its
@@ -553,12 +553,12 @@ func reachingSQL(holders, now string) string {
 	return fmt.Sprintf(`tenure(holder, ends) AS (
 		%[1]s
 	), placed(holder, id, ends) AS (
-		SELECT t.holder, m.group_id, max(m.ends) FROM tenure t CROSS JOIN LATERAL (
+		SELECT t.holder, m.group_id, pg_catalog.max(m.ends) FROM tenure t CROSS JOIN LATERAL (
 		  SELECT group_id, least(coalesce(t.ends, 'infinity'), expires_at) AS ends FROM rbac_members WHERE tenant = $1 AND principal = t.holder
 		    AND (expires_at IS NULL OR expires_at > %[2]s) OFFSET 0) m
 		GROUP BY t.holder, m.group_id
 		UNION
-		SELECT DISTINCT p.holder, m.group_id, max(least(p.ends, m.expires_at)) OVER (PARTITION BY p.holder, m.group_id)
+		SELECT DISTINCT p.holder, m.group_id, pg_catalog.max(least(p.ends, m.expires_at)) OVER (PARTITION BY p.holder, m.group_id)
 		FROM placed p %[3]s
 	), reaching(holder, k, ends) AS (
 		SELECT holder, holder, ends FROM tenure
@@ -572,7 +572,7 @@ func reachingSQL(holders, now string) string {
 // each ends, null for never, walked as reachingSQL walks them.
 func endsSQL(identity, now string) string {
 	return reachingSQL("ARRAY["+identity+"]", now) + `, ends(k, e) AS (
-	  SELECT k, nullif(max(coalesce(ends, 'infinity')), 'infinity') FROM reaching GROUP BY k
+	  SELECT k, nullif(pg_catalog.max(coalesce(ends, 'infinity')), 'infinity') FROM reaching GROUP BY k
 	)`
 }
 
@@ -594,7 +594,7 @@ func (a *Authorizer) restingOn(ctx context.Context, tx pgx.Tx, tenant string, id
 func (a *Authorizer) restingOnStmt(r *resting, tenant string, identities, groups []string, now time.Time) statement {
 	return stmt(collecting(&r.ids, collectStrings), `
 		WITH RECURSIVE `+insideSQL("$3", "$4", "NULL", false)+`, holders(k) AS (
-		  SELECT unnest($2::text[]) COLLATE "C" UNION SELECT principal FROM inside
+		  SELECT pg_catalog.unnest($2::text[]) COLLATE "C" UNION SELECT principal FROM inside
 		)
 		SELECT id::text FROM (`+byKey("ARRAY(SELECT k FROM holders)", "rbac_grants", "principal", "id",
 		"tenant = $1 AND source = 'activation' AND expires_at > $4")+`) a ORDER BY id`, tenant, identities, groups, now)
@@ -611,11 +611,11 @@ func collectStrings(rows pgx.Rows) ([]string, error) { return pgx.CollectRows(ro
 // holder's paths for each, once for each use of until.
 var restsSQL = `
 	WITH RECURSIVE act AS (
-	  SELECT g.id, g.principal, g.expires_at, g.activated_through FROM unnest($2::text[]) AS w(i) CROSS JOIN LATERAL (
+	  SELECT g.id, g.principal, g.expires_at, g.activated_through FROM pg_catalog.unnest($2::text[]) AS w(i) CROSS JOIN LATERAL (
 	    SELECT id, tenant, source, principal, expires_at, activated_through FROM rbac_grants WHERE id = w.i::uuid OFFSET 0) g
 	  WHERE g.tenant = $1 AND g.source = 'activation' AND g.expires_at > $3
 	), ` + reachingSQL("ARRAY(SELECT DISTINCT principal FROM act)", "$3") + `, rests(id, expires_at, until) AS (
-	  SELECT a.id, a.expires_at, max(coalesce(r.ends, 'infinity')) FILTER (WHERE r.k IS NOT NULL)
+	  SELECT a.id, a.expires_at, pg_catalog.max(coalesce(r.ends, 'infinity')) FILTER (WHERE r.k IS NOT NULL)
 	  FROM act a LEFT JOIN reaching r ON r.holder = a.principal AND r.k = a.activated_through
 	  GROUP BY a.id, a.expires_at
 	)
@@ -628,8 +628,8 @@ var restsSQL = `
 // number, 15 seconds under the change's locks for 5,000. The object is keyed by each id as a uuid,
 // as the activations are found: keyed by the id's text, one written otherwise, as in capitals, was
 // found and cut to no end at all.
-const cutSQL = `UPDATE rbac_grants g SET updated_by = $3, updated_at = now(),
-	  expires_at = ($2::timestamptz[])[((SELECT jsonb_object_agg(c.i::uuid, c.n) FROM unnest($1::text[]) WITH ORDINALITY AS c(i, n)) ->> g.id::text)::int]
+const cutSQL = `UPDATE rbac_grants g SET updated_by = $3, updated_at = pg_catalog.now(),
+	  expires_at = ($2::timestamptz[])[((SELECT pg_catalog.jsonb_object_agg(c.i::uuid, c.n) FROM pg_catalog.unnest($1::text[]) WITH ORDINALITY AS c(i, n)) ->> g.id::text)::int]
 	WHERE id = ANY($1::text[]::uuid[])
 	RETURNING ` + grantColumns
 

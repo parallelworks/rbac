@@ -191,7 +191,7 @@ func historySchema(ctx context.Context, tx pgx.Tx) (string, error) {
 	// another can take the lower id.
 	var ordered bool
 	if err := tx.QueryRow(ctx, `SELECT s.seqcache = 1 FROM pg_catalog.pg_sequence s
-		WHERE s.seqrelid = pg_catalog.pg_get_serial_sequence(pg_catalog.quote_ident($1) || '.rbac_history', 'id')::pg_catalog.regclass`,
+		WHERE s.seqrelid = pg_catalog.pg_get_serial_sequence(pg_catalog.quote_ident($1) || '.rbac_history', 'id')::pg_catalog.regclass::pg_catalog.oid`,
 		schema).Scan(&ordered); err != nil {
 		return "", err
 	}
@@ -223,9 +223,9 @@ func planted(n, here string) string {
 		    WHERE t.relnamespace = ` + here + ` AND t.relname = 'rbac_grants' AND t.relkind IN ('r', 'p'))
 		  OR EXISTS (SELECT FROM pg_catalog.aclexplode(` + n + `.nspacl) a WHERE a.privilege_type = 'CREATE' AND a.grantee <> ` + n + `.nspowner)
 		  OR EXISTS (SELECT FROM pg_catalog.pg_depend d
-		    WHERE d.refclassid = 'pg_catalog.pg_namespace'::pg_catalog.regclass AND d.refobjid = ` + n + `.oid
-		      AND d.classid <> 'pg_catalog.pg_default_acl'::pg_catalog.regclass
-		      AND NOT EXISTS (SELECT FROM pg_catalog.pg_class c WHERE d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass
+		    WHERE d.refclassid = 'pg_catalog.pg_namespace'::pg_catalog.regclass::pg_catalog.oid AND d.refobjid = ` + n + `.oid
+		      AND d.classid <> 'pg_catalog.pg_default_acl'::pg_catalog.regclass::pg_catalog.oid
+		      AND NOT EXISTS (SELECT FROM pg_catalog.pg_class c WHERE d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass::pg_catalog.oid
 		        AND c.oid = d.objid AND c.relkind = 'v' AND c.relowner = ` + n + `.nspowner)))`
 }
 
@@ -253,8 +253,8 @@ func asOfViews(ctx context.Context, q DB, schema string) (standIns, string, erro
 		  SELECT DISTINCT c.relnamespace AS oid FROM pg_catalog.pg_depend d
 		  JOIN pg_catalog.pg_rewrite w ON w.oid = d.objid
 		  JOIN pg_catalog.pg_class c ON c.oid = w.ev_class
-		  WHERE d.classid = 'pg_catalog.pg_rewrite'::pg_catalog.regclass AND d.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass
-		    AND d.refobjid = $1::pg_catalog.text::pg_catalog.regclass AND c.relkind = 'v' AND c.relname = 'rbac_grants'
+		  WHERE d.classid = 'pg_catalog.pg_rewrite'::pg_catalog.regclass::pg_catalog.oid AND d.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass::pg_catalog.oid
+		    AND d.refobjid = $1::pg_catalog.text::pg_catalog.regclass::pg_catalog.oid AND c.relkind = 'v' AND c.relname = 'rbac_grants'
 		    AND c.relowner = (SELECT t.relowner FROM pg_catalog.pg_class t
 		      WHERE t.relnamespace = (SELECT here.oid FROM here) AND t.relname = 'rbac_grants' AND t.relkind IN ('r', 'p'))
 		    AND NOT pg_catalog.pg_is_other_temp_schema(c.relnamespace) AND c.relnamespace <> pg_catalog.pg_my_temp_schema()),
@@ -316,14 +316,14 @@ func noViews(ctx context.Context, q DB, schema string) error {
 		  JOIN pg_catalog.pg_class c ON c.oid = w.ev_class
 		  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 		  JOIN pg_catalog.pg_roles r ON r.oid = c.relowner
-		  WHERE d.classid = 'pg_catalog.pg_rewrite'::pg_catalog.regclass AND d.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass
-		    AND d.refobjid = $1::pg_catalog.text::pg_catalog.regclass AND c.relkind = 'v' AND c.relname = 'rbac_grants'
+		  WHERE d.classid = 'pg_catalog.pg_rewrite'::pg_catalog.regclass::pg_catalog.oid AND d.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass::pg_catalog.oid
+		    AND d.refobjid = $1::pg_catalog.text::pg_catalog.regclass::pg_catalog.oid AND c.relkind = 'v' AND c.relname = 'rbac_grants'
 		    AND NOT pg_catalog.pg_is_other_temp_schema(c.relnamespace) AND c.relnamespace <> pg_catalog.pg_my_temp_schema())
 		SELECT coalesce((SELECT r.rolname::pg_catalog.text FROM pg_catalog.pg_roles r WHERE r.oid = (SELECT owner.relowner FROM owner)), ''),
 		  coalesce((SELECT r.rolname::pg_catalog.text FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_roles r ON r.oid = p.proowner
 		    WHERE p.pronamespace = (SELECT here.oid FROM here) AND p.proname = 'rbac_as_of_views' AND p.pronargs = 0), ''),
 		  coalesce((SELECT v.nspname FROM v ORDER BY v.nspname, v.rolname LIMIT 1), ''), coalesce((SELECT v.rolname FROM v ORDER BY v.nspname, v.rolname LIMIT 1), ''),
-		  pg_catalog.to_regnamespace(pg_catalog.quote_ident($2 || '_as_of')) IS NOT NULL, pg_catalog.octet_length($2)`,
+		  pg_catalog.to_regnamespace(pg_catalog.quote_ident($2 OPERATOR(pg_catalog.||) '_as_of')) IS NOT NULL, pg_catalog.octet_length($2)`,
 		historyTable(schema), schema).Scan(&owner, &made, &in, &by, &standing, &bytes); err != nil {
 		return err
 	}
@@ -503,12 +503,12 @@ func (a *Authorizer) readAsOf(ctx context.Context, tx pgx.Tx, tenant string, at 
 	// pages of history a search read turned on which reads its connection had run before.
 	set := asOfSet{standIns: views}
 	var current string
-	if err := tx.QueryRow(ctx, `SELECT set_config('rbac.as_of_tenant', $1, true),
-		set_config('rbac.as_of', pg_catalog.to_char($2::pg_catalog.timestamptz `+inUTC+`, '`+asOfTime+`'), true),
-		set_config('rbac.as_of_cluster', (pg_catalog.pg_control_system()).system_identifier::pg_catalog.text, true),
-		set_config('plan_cache_mode', 'force_custom_plan', true), set_config('jit', 'off', true),
-		set_config('gin_fuzzy_search_limit', '0', true), set_config('transaction_read_only', 'on', true),
-		set_config('search_path', pg_catalog.quote_ident($3) || ', pg_temp, ' || pg_catalog.current_setting('search_path'), true),
+	if err := tx.QueryRow(ctx, `SELECT pg_catalog.set_config('rbac.as_of_tenant', $1, true),
+		pg_catalog.set_config('rbac.as_of', pg_catalog.to_char($2::pg_catalog.timestamptz `+inUTC+`, '`+asOfTime+`'), true),
+		pg_catalog.set_config('rbac.as_of_cluster', (pg_catalog.pg_control_system()).system_identifier::pg_catalog.text, true),
+		pg_catalog.set_config('plan_cache_mode', 'force_custom_plan', true), pg_catalog.set_config('jit', 'off', true),
+		pg_catalog.set_config('gin_fuzzy_search_limit', '0', true), pg_catalog.set_config('transaction_read_only', 'on', true),
+		pg_catalog.set_config('search_path', pg_catalog.quote_ident($3) || ', pg_temp, ' || pg_catalog.current_setting('search_path'), true),
 		pg_catalog.current_schema()`,
 		tenant, at, views.views).Scan(&set.tenant, &set.at, &set.cluster, nil, nil, nil, nil, &set.path, &current); err != nil {
 		return standIns{}, err
@@ -572,7 +572,7 @@ func (b byTime) counts(v string) string {
 // hasn't committed (byAnother).
 func (b byTime) committedBy(v string) string {
 	return b.byAnother(v) + `
-		AND coalesce((SELECT max(c.effective_at) FROM ` + b.history + ` c WHERE c.entity = 'commit' AND c.txid = ` + v + `.txid
+		AND coalesce((SELECT pg_catalog.max(c.effective_at) FROM ` + b.history + ` c WHERE c.entity = 'commit' AND c.txid = ` + v + `.txid
 		    AND c.cluster IS NOT DISTINCT FROM ` + v + `.cluster),
 		  ` + v + `.effective_at) <= ` + b.at
 }
@@ -637,7 +637,7 @@ func sameTransaction(v, w string) string {
 // it committed, where it records commits.
 func (b byTime) byCommit(h, dated, committed string) string {
 	return `(SELECT CASE WHEN c.at IS NULL THEN ` + dated + ` ELSE ` + committed + ` END
-		FROM (SELECT max(c.effective_at) AS at FROM ` + b.history + ` c WHERE c.entity = 'commit' AND c.txid = ` + h + `.txid
+		FROM (SELECT pg_catalog.max(c.effective_at) AS at FROM ` + b.history + ` c WHERE c.entity = 'commit' AND c.txid = ` + h + `.txid
 		  AND c.cluster IS NOT DISTINCT FROM ` + h + `.cluster) c)`
 }
 

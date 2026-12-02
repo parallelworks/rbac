@@ -81,7 +81,7 @@ func (a *Authorizer) recording(ctx context.Context, tx pgx.Tx, actor Principal, 
 	// In a batch (planned), which sends it in UTF8 whatever the session's client_encoding: a host's
 	// DB wrapper can set another before each statement, after the change's transaction set UTF8
 	// (inUTF8), and history would then name another actor.
-	if err := a.planned(ctx, tx, nil, nil, `SELECT set_config('rbac.change', $1, true)`, string(b)); err != nil {
+	if err := a.planned(ctx, tx, nil, nil, `SELECT pg_catalog.set_config('rbac.change', $1, true)`, string(b)); err != nil {
 		return nil, err
 	}
 	// In a transaction of its own that hands nothing to OnChange, nothing writes after the change,
@@ -90,7 +90,7 @@ func (a *Authorizer) recording(ctx context.Context, tx pgx.Tx, actor Principal, 
 		return func() error { return nil }, nil
 	}
 	return func() error {
-		_, err := tx.Exec(ctx, `SELECT set_config('rbac.change', '', true)`)
+		_, err := tx.Exec(ctx, `SELECT pg_catalog.set_config('rbac.change', '', true)`)
 		return err
 	}, nil
 }
@@ -187,14 +187,14 @@ func followable(ctx context.Context, tx pgx.Tx, schema string, after Cursor) (ge
 	// ran, so History refuses rather than leave the export behind with no word.
 	var held, pruned bool
 	var ahead *uint64
-	if err := tx.QueryRow(ctx, `SELECT s.system_identifier::pg_catalog.text || '/' || left(pg_walfile_name(pg_current_wal_lsn()), 8)
+	if err := tx.QueryRow(ctx, `SELECT s.system_identifier::pg_catalog.text || '/' || pg_catalog.left(pg_catalog.pg_walfile_name(pg_catalog.pg_current_wal_lsn()), 8)
 		    || '/' || d.oid::pg_catalog.text || '/' || c.relnamespace::pg_catalog.text,
 		  EXISTS (SELECT 1 FROM `+history+` WHERE txid = $1::pg_catalog.xid8 AND id = $2 AND recorded_at = $3),
 		  $5::boolean AND `+prunedPast(history, "$1::pg_catalog.xid8", "$2", "$6::pg_catalog.xid8")+`,
-		  (SELECT a.txid FROM `+history+` a WHERE a.txid >= pg_snapshot_xmax(pg_current_snapshot()) AND a.entity <> 'commit'
-		    AND a.txid IS DISTINCT FROM pg_current_xact_id_if_assigned() ORDER BY a.txid DESC LIMIT 1)
-		FROM pg_control_system() s, pg_catalog.pg_database d, pg_catalog.pg_class c
-		WHERE d.datname = current_database() AND c.oid = $4::pg_catalog.text::pg_catalog.regclass`,
+		  (SELECT a.txid FROM `+history+` a WHERE a.txid >= pg_catalog.pg_snapshot_xmax(pg_catalog.pg_current_snapshot()) AND a.entity <> 'commit'
+		    AND a.txid IS DISTINCT FROM pg_catalog.pg_current_xact_id_if_assigned() ORDER BY a.txid DESC LIMIT 1)
+		FROM pg_catalog.pg_control_system() s, pg_catalog.pg_database d, pg_catalog.pg_class c
+		WHERE d.datname = pg_catalog.current_database() AND c.oid = $4::pg_catalog.text::pg_catalog.regclass::pg_catalog.oid`,
 		after.TxID, after.ID, storedTime(after.RecordedAt), history, after.following(), after.prunesFrom()).Scan(&generation, &held, &pruned, &ahead); err != nil {
 		return "", err
 	}
@@ -268,7 +268,7 @@ func prunedPast(history, txid, id, fromTxid string) string {
 // count the prune as one since, and refuse its cursor before the last record the prune deleted.
 func unsettled(history string) string {
 	return `EXISTS (SELECT FROM ` + history + ` g WHERE g.entity = 'history' AND g.op = 'prune'
-		AND g.txid >= pg_snapshot_xmin(pg_current_snapshot()))`
+		AND g.txid >= pg_catalog.pg_snapshot_xmin(pg_catalog.pg_current_snapshot()))`
 }
 
 // errPrunedPast is why History refuses a cursor after which a prune deleted records.
@@ -315,8 +315,8 @@ const inUTC = `AT TIME ZONE pg_catalog.interval '00:00'`
 // them, by which a prune of the same finds where the last stopped, and AsOf the latest prune: in
 // UTC, as text that sorts as its time, as every prune's key has been.
 const (
-	pruneKey     = `to_char($1::pg_catalog.timestamptz ` + inUTC + `, 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`
-	pruneThrough = `jsonb_build_object('txid', $2::pg_catalog.xid8::pg_catalog.text, 'id', $3::bigint)`
+	pruneKey     = `pg_catalog.to_char($1::pg_catalog.timestamptz ` + inUTC + `, 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`
+	pruneThrough = `pg_catalog.jsonb_build_object('txid', $2::pg_catalog.xid8::pg_catalog.text, 'id', $3::bigint)`
 )
 
 // PruneHistory deletes from history, on db, records that an export has read past and that later
@@ -409,7 +409,7 @@ func pruneWindow(ctx context.Context, tx pgx.Tx, before time.Time, through Curso
 	// cluster the prune reads, whose txid of its own transaction names its own versions (byAnother).
 	var future bool
 	var cluster int64
-	if err := tx.QueryRow(ctx, `SELECT $1::pg_catalog.timestamptz > statement_timestamp(), (pg_catalog.pg_control_system()).system_identifier`,
+	if err := tx.QueryRow(ctx, `SELECT $1::pg_catalog.timestamptz > pg_catalog.statement_timestamp(), (pg_catalog.pg_control_system()).system_identifier`,
 		before).Scan(&future, &cluster); err != nil {
 		return 0, nil, err
 	}
@@ -429,14 +429,14 @@ func pruneWindow(ctx context.Context, tx pgx.Tx, before time.Time, through Curso
 	// where history's statistics hold no prune, the planner counts them as none, and would read
 	// every prune by history's index of prunes, as for the check of through (prunedPast).
 	if from < 0 {
-		if err := tx.QueryRow(ctx, `SELECT coalesce(max(p.reached), 0) FROM (SELECT (after->>'reached')::bigint AS reached FROM `+history+`
+		if err := tx.QueryRow(ctx, `SELECT coalesce(pg_catalog.max(p.reached), 0) FROM (SELECT (after->>'reached')::bigint AS reached FROM `+history+`
 			WHERE tenant = '' AND entity = 'history' AND key = `+pruneKey+`
 			  AND op = 'prune' AND after->'through' = `+pruneThrough+` ORDER BY effective_at DESC) p`,
 			before, through.TxID, through.ID).Scan(&from); err != nil {
 			return 0, nil, err
 		}
 	}
-	if _, err := tx.Exec(ctx, `SELECT set_config('rbac.prune', 'on', true)`); err != nil {
+	if _, err := tx.Exec(ctx, `SELECT pg_catalog.set_config('rbac.prune', 'on', true)`); err != nil {
 		return 0, nil, err
 	}
 	b := byTime{history: history, at: "$1", cluster: "$7::pg_catalog.int8"}
@@ -477,7 +477,7 @@ func pruneWindow(ctx context.Context, tx pgx.Tx, before time.Time, through Curso
 	// record deleted.
 	if err := tx.QueryRow(ctx, `
 		WITH win AS (
-		  SELECT max(id) AS last FROM (SELECT id FROM `+history+` WHERE id > $5 ORDER BY id LIMIT $6) w
+		  SELECT pg_catalog.max(id) AS last FROM (SELECT id FROM `+history+` WHERE id > $5 ORDER BY id LIMIT $6) w
 		), versions AS (
 		  SELECT h.id FROM `+history+` h
 		  WHERE h.id > $5 AND h.id <= (SELECT last FROM win) AND (h.txid, h.id) < ($2::pg_catalog.xid8, $3)
@@ -497,24 +497,24 @@ func pruneWindow(ctx context.Context, tx pgx.Tx, before time.Time, through Curso
 		  -- By id, from the batch: a join could read all of history to find it.
 		  DELETE FROM `+history+` WHERE id = ANY (ARRAY(SELECT id FROM doomed)) RETURNING txid, id
 		), reach AS (
-		  SELECT CASE WHEN (SELECT count(*) FROM doomed) = $4 THEN (SELECT max(id) FROM doomed) ELSE (SELECT last FROM win) END AS id
+		  SELECT CASE WHEN (SELECT pg_catalog.count(*) FROM doomed) = $4 THEN (SELECT pg_catalog.max(id) FROM doomed) ELSE (SELECT last FROM win) END AS id
 		), latest AS (
 		  SELECT txid, id FROM pruned ORDER BY txid DESC, id DESC LIMIT 1
 		), recorded AS (
 		  INSERT INTO `+history+` (effective_at, tenant, entity, key, op, after, how)
-		  SELECT greatest(statement_timestamp(), transaction_timestamp()), '', 'history', `+pruneKey+`, 'prune',
-		    jsonb_build_object('before', $1::pg_catalog.timestamptz, 'through', `+pruneThrough+`,
-		      'deleted', (SELECT count(*) FROM pruned), 'reached', (SELECT id FROM reach),
-		      'last', jsonb_build_object('txid', l.txid::pg_catalog.text, 'id', l.id)),
+		  SELECT greatest(pg_catalog.statement_timestamp(), pg_catalog.transaction_timestamp()), '', 'history', `+pruneKey+`, 'prune',
+		    pg_catalog.jsonb_build_object('before', $1::pg_catalog.timestamptz, 'through', `+pruneThrough+`,
+		      'deleted', (SELECT pg_catalog.count(*) FROM pruned), 'reached', (SELECT id FROM reach),
+		      'last', pg_catalog.jsonb_build_object('txid', l.txid::pg_catalog.text, 'id', l.id)),
 		    'PruneHistory'
 		  FROM latest l
 		)
-		SELECT (SELECT count(*) FROM pruned), (SELECT id FROM reach)`,
+		SELECT (SELECT pg_catalog.count(*) FROM pruned), (SELECT id FROM reach)`,
 		pgx.QueryExecModeCacheDescribe, before, through.TxID, through.ID, most, from, maxPrune, cluster).Scan(&n, &next); err != nil {
 		return 0, nil, err
 	}
 	// Under a host's transaction, which goes on past the prune.
-	if _, err := tx.Exec(ctx, `SELECT set_config('rbac.prune', '', true)`); err != nil {
+	if _, err := tx.Exec(ctx, `SELECT pg_catalog.set_config('rbac.prune', '', true)`); err != nil {
 		return 0, nil, err
 	}
 	if err := restore(); err != nil {
@@ -773,13 +773,13 @@ func (a *Authorizer) History(ctx context.Context, after Cursor, limit int) ([]Re
 		rows, err := a.plannedQuery(ctx, tx, nil, `
 			SELECT id, txid, recorded_at, effective_at, tenant, entity, key, op, coalesce(principal, ''), coalesce(role, ''),
 			  coalesce(scope, ''), coalesce(group_id, ''), expires_at, before, after, actor, on_behalf_of, how, request, reason, db_user,
-			  (SELECT max(c.effective_at) FROM `+table+` c WHERE c.entity = 'commit' AND c.txid = p.txid
+			  (SELECT pg_catalog.max(c.effective_at) FROM `+table+` c WHERE c.entity = 'commit' AND c.txid = p.txid
 			    AND c.cluster IS NOT DISTINCT FROM p.cluster), coalesce(p.cluster::pg_catalog.text, ''),
 			  $6::boolean AND `+prunedPast(table, "$1::pg_catalog.xid8", "$2", "$7::pg_catalog.xid8")+`,
-			  pg_snapshot_xmin(pg_current_snapshot())
+			  pg_catalog.pg_snapshot_xmin(pg_catalog.pg_current_snapshot())
 			FROM (
-			  SELECT h.*, row_number() OVER w AS n,
-			    sum(CASE WHEN h.bytes IS NOT NULL THEN h.bytes
+			  SELECT h.*, pg_catalog.row_number() OVER w AS n,
+			    pg_catalog.sum(CASE WHEN h.bytes IS NOT NULL THEN h.bytes
 			        WHEN h.unsized <= $5 THEN coalesce(pg_catalog.octet_length(h.before::pg_catalog.text), 0) + coalesce(pg_catalog.octet_length(h.after::pg_catalog.text), 0)
 			        ELSE $4 + 1 END
 			      + pg_catalog.octet_length(h.tenant) + pg_catalog.octet_length(h.entity) + pg_catalog.octet_length(h.key) + pg_catalog.octet_length(h.op)
@@ -788,10 +788,10 @@ func (a *Authorizer) History(ctx context.Context, after Cursor, limit int) ([]Re
 			      + pg_catalog.octet_length(h.actor) + pg_catalog.octet_length(h.on_behalf_of) + pg_catalog.octet_length(h.how)
 			      + pg_catalog.octet_length(h.request) + pg_catalog.octet_length(h.reason) + pg_catalog.octet_length(h.db_user)) OVER w AS reached
 			  FROM (
-			    SELECT h.*, count(*) FILTER (WHERE h.bytes IS NULL) OVER (ORDER BY h.txid, h.id ROWS UNBOUNDED PRECEDING) AS unsized
+			    SELECT h.*, pg_catalog.count(*) FILTER (WHERE h.bytes IS NULL) OVER (ORDER BY h.txid, h.id ROWS UNBOUNDED PRECEDING) AS unsized
 			    FROM (
 			      SELECT * FROM `+table+`
-			      WHERE (txid, id) > ($1::pg_catalog.xid8, $2) AND txid < pg_snapshot_xmin(pg_current_snapshot()) AND entity <> 'commit'
+			      WHERE (txid, id) > ($1::pg_catalog.xid8, $2) AND txid < pg_catalog.pg_snapshot_xmin(pg_catalog.pg_current_snapshot()) AND entity <> 'commit'
 			        AND ($6::boolean OR NOT `+unsettled(table)+`)
 			      ORDER BY txid, id LIMIT $3
 			    ) h
