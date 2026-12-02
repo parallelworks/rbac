@@ -2269,9 +2269,10 @@ schema a change keys its advisory locks by (`tablesSchema`), so changes in sessi
 it didn't wait for each other, History's generation, and `AsOf`'s finding of its views.
 `rbac_as_of_views`, which the administrator runs by hand, reads the catalog and history's columns by
 that session's path (README, step 5). A qualified name is the same operator or function, so plans
-and the indexes they use are unchanged. `rbac_group_members` runs its statements by EXECUTE, parsed by its caller's
-path, so from `0035_pinned_member_reads` they name pg_catalog's too, as the package's other
-functions' bodies, parsed as they are made, do. Operators of the very types pg_catalog defines them
+and the indexes they use are unchanged. `rbac_group_members` runs its statements by EXECUTE, parsed
+by its caller's path, so from `0035_pinned_member_reads` they name pg_catalog's too, as the
+package's other functions' bodies, parsed as they are made, do. Operators of the very types
+pg_catalog defines them
 for, as `=` of text, stay unqualified: an overload of those types in a schema named after
 pg_catalog is never taken, and one named before pg_catalog takes the place of pg_catalog's in every
 statement of the session, the host's own too, which no naming in the package's statements could
