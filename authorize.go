@@ -1523,7 +1523,9 @@ func (a *Authorizer) searchable(ctx context.Context, s Subject, p Permission, te
 	return a.giving(p, resourceType), false, nil
 }
 
-// Columns names the host's columns that Filter reads.
+// Columns names the host's columns that Filter reads: trusted host SQL, which the condition names as
+// given, by the host's session's search_path, as it names the package's tables and rbac_tenant_keys
+// by the package's schema (Filter).
 type Columns struct {
 	// Tenant is the resource's tenant, compared as text, byte for byte, as Authorize compares it:
 	// a column of another type, such as uuid, matches the tenant its text names.
@@ -1566,9 +1568,13 @@ type Predicate struct {
 // as late as the first time after the holding was read that the subject's membership, or its last
 // path to one of its groups, ended, so a query run once DeleteExpired has deleted by such a time
 // since Filter comes back empty, but not by a place that ended while another, from another source
-// or through another group, kept the subject in the group. Build one for each query. The host's
-// query must reach this package's tables and call its function rbac_tenant_keys (they are in the
-// pool's schema), and column names are trusted host code; every value is an argument. It counts
+// or through another group, kept the subject in the group. Build one for each query. It names the
+// package's tables and its function rbac_tenant_keys by the package's schema, the one whose tables
+// its own statements read, so the host's session needn't name that schema on its search_path, and
+// one it names first holding a table or function of the same name isn't read in their place; the
+// host's role needs SELECT on the tables and EXECUTE on the function. One built within AsOf's read
+// names them by the read's search_path, whose views of the time stand in for the tables (AsOf).
+// Column names are trusted host code; every value is an argument. It counts
 // only unconditional grants, and leaves out every resource a deny covers, conditional ones
 // included, so it never keeps one Authorize refuses: Reachable's Conditional and ConditionalExcept
 // name the scopes where that may be too strict. It keeps only the rows whose own key, their path's
