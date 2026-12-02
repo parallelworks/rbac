@@ -630,7 +630,10 @@ func advisoryLocks(t *testing.T, pool *pgxpool.Pool, a *rbac.Authorizer, actor r
 // pg_catalog too, was taken over it. Holding of no two, a change keyed its locks by another schema
 // than a session without it, so their changes didn't wait for each other, History failed and AsOf
 // failed; holding of any two, every change failed, History gave another generation, which no cursor
-// of the export follows, and AsOf refused. They compare oids.
+// of the export follows, and AsOf refused. They compare oids. So do AsOf's check that the views'
+// schema holds nothing else, which, holding of no two, found nothing there and read through a
+// schema holding another's function; and, where no views stand, its advice, which, holding of any
+// two, took another schema's view named as one of them for AsOf's, and said to drop that.
 func TestTheCatalogIsReadByOidWhateverTheSearchPathHolds(t *testing.T) {
 	for name, def := range map[string]string{"of no two": noRelation, "of any two": everyRelation} {
 		t.Run(name, func(t *testing.T) {
@@ -647,7 +650,8 @@ func TestTheCatalogIsReadByOidWhateverTheSearchPathHolds(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			for _, p := range overloaded(t, h, def) {
+			paths := overloaded(t, h, def)
+			for _, p := range paths {
 				if got, err := advisoryLocks(t, p.pool, p.authz, owner); err != nil || !slices.Equal(got, want) {
 					t.Errorf("on search_path %s, the change holds the locks %v (%v), not %v", p.name, got, err, want)
 				}
@@ -660,6 +664,37 @@ func TestTheCatalogIsReadByOidWhateverTheSearchPathHolds(t *testing.T) {
 					return nil
 				}); err != nil || allowed != nil {
 					t.Errorf("on search_path %s, AsOf: %v, %v", p.name, err, allowed)
+				}
+			}
+			read := func(*rbac.Authorizer) error { return nil }
+			views := viewsOf(t, h)
+			if _, err := h.pool.Exec(ctx, `CREATE FUNCTION `+views+`.planted() RETURNS int LANGUAGE sql RETURN 1`); err != nil {
+				t.Fatal(err)
+			}
+			for _, p := range paths {
+				if err := p.authz.AsOf(ctx, "t1", at, read); !errors.Is(err, rbac.ErrInvalid) || !strings.Contains(err.Error(), "holds more than its owner's views") {
+					t.Errorf("on search_path %s, AsOf through a schema of views holding a function: %v", p.name, err)
+				}
+			}
+			// With no views, beside another schema's view named as one of them, reading another table.
+			decoy := pgx.Identifier{strings.Trim(currentSchema(t, h), `"`) + "_decoy"}.Sanitize()
+			t.Cleanup(func() {
+				if _, err := h.pool.Exec(context.WithoutCancel(ctx), `DROP SCHEMA IF EXISTS `+decoy+` CASCADE; SELECT rbac_as_of_views()`); err != nil {
+					t.Error(err)
+				}
+			})
+			for _, sql := range []string{`DROP SCHEMA ` + views + ` CASCADE`, `CREATE SCHEMA ` + decoy, `CREATE VIEW ` + decoy + `.rbac_grants AS SELECT tenant FROM rbac_roles`} {
+				if _, err := h.pool.Exec(ctx, sql); err != nil {
+					t.Fatal(err)
+				}
+			}
+			advice := h.authz.AsOf(ctx, "t1", at, read)
+			if !errors.Is(advice, rbac.ErrInvalid) {
+				t.Fatalf("AsOf with no views: %v", advice)
+			}
+			for _, p := range paths {
+				if err := p.authz.AsOf(ctx, "t1", at, read); err == nil || err.Error() != advice.Error() {
+					t.Errorf("on search_path %s, AsOf with no views: %v, not %v", p.name, err, advice)
 				}
 			}
 		})
