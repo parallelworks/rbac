@@ -1574,9 +1574,13 @@ type Predicate struct {
 // one it names first holding a table or function of the same name isn't read in their place; the
 // host's role needs SELECT on the tables and EXECUTE on the function. One built within AsOf's read
 // names them by the read's search_path, whose views of the time stand in for the tables (AsOf), and
-// keeps no row but within a read of the same installation's views, at the same time, on the same
-// database cluster: run within another installation's read, as of another schema in the database
-// at the same time, it would read the other's history.
+// keeps no row but within a read at the same time of its own installation: the package's schema in
+// one database of one database cluster, told apart by the views' schema's and the database's oids
+// and the cluster's system identifier. Run within another's read, as of another schema, or another
+// database, one made from this one as its template too, it would read the other's history. A
+// physical copy of the cluster, a hot standby or a replica promoted, keeps all three, and its
+// history is this one's only as far as it has replayed, or had when promoted: so build a condition
+// on the server it runs on.
 // Column names are trusted host code; every value is an argument. It counts
 // only unconditional grants, and leaves out every resource a deny covers, conditional ones
 // included, so it never keeps one Authorize refuses: Reachable's Conditional and ConditionalExcept
@@ -1760,17 +1764,23 @@ func (a *Authorizer) Filter(ctx context.Context, s Subject, p Permission, tenant
 	// time: it names the tables by the read's search_path, whose views then are the other's, which
 	// read the other's history, so it would keep what another installation's grants gave. So it
 	// keeps none but where the current schema is its read's views', by oid, which no rename or
-	// client_encoding changes, on its read's cluster: the views read every cluster's records, and
-	// another cluster's schema can have the oid, as one set up alike does. The views read only the
+	// client_encoding changes, in its read's database, by oid, on its read's cluster: a schema's
+	// oid is unique only within a database, and a database made from another as its template, as
+	// one for each customer can be, copies them all, while every database of a cluster has its
+	// system identifier; and the views read every cluster's records, and another cluster's schema
+	// can have the oid, as one set up alike does. Not the timeline, as History's generation reads
+	// it: two clones promoted from one primary take the same, and a hot standby, where AsOf reads
+	// too, can read only its last checkpoint's, minutes behind a promotion. The views read only the
 	// read's tenant's rows, where one of another tenant finds none of its own.
 	guard := "pg_catalog.current_setting('gin_fuzzy_search_limit') = '0' AND pg_catalog.current_setting('client_encoding') = 'UTF8'"
 	pred.Args = append(pred.Args, args...)
 	if a.asOf {
 		guard += fmt.Sprintf(` AND pg_catalog.current_setting('rbac.as_of', true) = %s::pg_catalog.text
 			AND pg_catalog.current_setting('rbac.as_of_cluster', true) = %s::pg_catalog.text
+			AND %s OPERATOR(pg_catalog.=) %s::pg_catalog.oid
 			AND pg_catalog.to_regnamespace(pg_catalog.quote_ident(pg_catalog.current_schema()))::pg_catalog.oid OPERATOR(pg_catalog.=) %s::pg_catalog.oid`,
-			arg(len(pred.Args)), arg(len(pred.Args)+1), arg(len(pred.Args)+2))
-		pred.Args = append(pred.Args, a.asOfAt, a.asOfCluster, a.asOfViews)
+			arg(len(pred.Args)), arg(len(pred.Args)+1), databaseSQL, arg(len(pred.Args)+2), arg(len(pred.Args)+3))
+		pred.Args = append(pred.Args, a.asOfAt, a.asOfCluster, a.asOfDatabase, a.asOfViews)
 	} else {
 		guard += " AND coalesce(pg_catalog.current_setting('rbac.as_of', true), '') = ''"
 	}

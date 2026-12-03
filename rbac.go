@@ -1145,14 +1145,16 @@ type Authorizer struct {
 	// asOf is set on an Authorizer AsOf gave, which reads the past and changes nothing; history is
 	// then the table its views read, by its schema, and schema the package's, as the current one is
 	// the views'. asOfAt is the time it reads as of, as rbac.as_of holds it, asOfCluster the cluster
-	// it reads on, as rbac.as_of_cluster does, and asOfViews the oid of the views' schema.
-	asOf        bool
-	asOfAt      string
-	asOfCluster string
-	asOfViews   uint32
-	history     string
-	schema      string
-	roles       map[Role]RoleDefinition
+	// it reads on, as rbac.as_of_cluster does, asOfDatabase the oid of the database it reads, and
+	// asOfViews the oid of the views' schema.
+	asOf         bool
+	asOfAt       string
+	asOfCluster  string
+	asOfDatabase uint32
+	asOfViews    uint32
+	history      string
+	schema       string
+	roles        map[Role]RoleDefinition
 	// roleSets are the built-in roles' permissions and types as sets.
 	roleSets   map[Role]roleSet
 	containers map[string]bool

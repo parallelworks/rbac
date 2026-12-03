@@ -790,6 +790,122 @@ func TestAFilterConditionAsOfATimeKeepsNoRowInAnotherInstallationsRead(t *testin
 	})
 }
 
+// A database made from another as its template, as one for each customer can be, copies every
+// schema's oid, and every database of a cluster has its system identifier, so a Filter condition
+// built within the original's AsOf read, run in the host's query within the copy's read at the same
+// time, passed its guard, read the copy's views and kept c1, which only the copy's grants give. It
+// keeps no row but in its own database's read; one of no time, and one run outside a read, keep none
+// in the copy either.
+func TestAFilterConditionAsOfATimeKeepsNoRowInADatabaseMadeFromItsOwn(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 120*time.Second)
+	defer cancel()
+	c2 := cluster
+	c2.ID = "c2"
+	template, url := pgtest.Database(t, "TEMPLATE template0")
+	pool := pgtest.OpenIn(t, url, "")
+	var schema string
+	if err := pool.QueryRow(ctx, `SELECT current_schema()`).Scan(&schema); err != nil {
+		t.Fatal(err)
+	}
+	h := setupOn(t, pool)
+	u := h.as(t, "u")
+	h.seed(t, grant(c2.Scope(), "cluster.login", rbac.User, "u"))
+	if _, err := pool.Exec(ctx, `CREATE TABLE clusters (tenant text NOT NULL, id text NOT NULL, path text[] NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range []rbac.Resource{cluster, c2} {
+		if _, err := pool.Exec(ctx, `INSERT INTO clusters VALUES ('t1', $1, $2)`, r.ID, h.path(t, r)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A database is copied only while no session is connected to it.
+	pool.Close()
+	_, copied := pgtest.Database(t, "TEMPLATE "+template)
+	open := func(url string) *pgxpool.Pool {
+		t.Helper()
+		cfg, err := pgxpool.ParseConfig(url)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.ConnConfig.RuntimeParams["search_path"] = pgx.Identifier{schema}.Sanitize()
+		pool, err := pgxpool.NewWithConfig(ctx, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(pool.Close)
+		return pool
+	}
+	original, duplicate := harnessOn(t, open(url)), harnessOn(t, open(copied))
+	// In the copy alone, u holds cluster.login on c1 too.
+	duplicate.seed(t, grant(cluster.Scope(), "cluster.login", rbac.User, "u"))
+	at := dbNow(t, original)
+	cols := rbac.Columns{Tenant: "tenant", Path: "path"}
+	var asOf rbac.Predicate
+	if err := original.authz.AsOf(ctx, "t1", at, func(b *rbac.Authorizer) error {
+		if err := b.Authorize(ctx, u, login, cluster); !errors.Is(err, rbac.ErrDenied) {
+			t.Errorf("in the original, as of the time, u on c1: %v", err)
+		}
+		var err error
+		asOf, err = b.Filter(ctx, u, login, "t1", "cluster", cols, 1)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	live, err := original.authz.Filter(ctx, u, login, "t1", "cluster", cols, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kept := func(q pgx.Tx, pred rbac.Predicate) []string {
+		t.Helper()
+		rows, err := q.Query(ctx, `SELECT id FROM clusters WHERE `+pred.SQL+` ORDER BY id`, pred.Args...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ids
+	}
+	// read runs on a host's transaction of h's pool, within h's AsOf read where within.
+	on := func(h *harness, within bool, read func(tx pgx.Tx)) {
+		t.Helper()
+		tx, err := h.pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+		if !within {
+			read(tx)
+			return
+		}
+		if err := h.authz.WithTx(tx).AsOf(ctx, "t1", at, func(*rbac.Authorizer) error {
+			read(tx)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	on(original, true, func(tx pgx.Tx) {
+		if got := kept(tx, asOf); !slices.Equal(got, []string{"c2"}) {
+			t.Errorf("in the original's read, its condition keeps %q, not c2", got)
+		}
+	})
+	on(duplicate, true, func(tx pgx.Tx) {
+		if got := kept(tx, asOf); len(got) > 0 {
+			t.Errorf("in the copy's read, the original's condition keeps %q, which the copy's grants give", got)
+		}
+		if got := kept(tx, live); len(got) > 0 {
+			t.Errorf("in the copy's read, the original's live condition keeps %q", got)
+		}
+	})
+	on(duplicate, false, func(tx pgx.Tx) {
+		if got := kept(tx, asOf); len(got) > 0 {
+			t.Errorf("in the copy, outside a read, the original's as-of condition keeps %q", got)
+		}
+	})
+}
+
 // A Filter condition AsOf's read built, run once read returned, on the host's transaction or the
 // pool, read the tables as they are now by the time of the past, so kept what a grant that had
 // expired since gave, which a check refused. It keeps no row but where the read's settings stand.
