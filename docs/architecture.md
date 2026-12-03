@@ -1385,8 +1385,10 @@ flowchart LR
   another as its template copies them all, while every database of a cluster has its system
   identifier; and the views read every cluster's records, as another cluster's schema can have the
   oid. Not the timeline, which History's generation reads too: two copies promoted from one primary
-  take the same, and a hot standby, where `AsOf` reads, can read only its last checkpoint's,
-  minutes behind a promotion; a promoted copy's history is the primary's until it was promoted.
+  take the same, and a hot standby, where `AsOf` reads, can read only its last checkpoint's, minutes
+  behind a promotion; a hot standby's history is the primary's as far as it has replayed, and a
+  promoted copy's as far as it had when promoted, so a condition is built on the server its query
+  runs on.
   The views read only their read's tenant, where one of another tenant finds nothing of its own.
   Its operators and functions are found by the host
   session's search_path, which can name a schema another role creates in: PostgreSQL takes one

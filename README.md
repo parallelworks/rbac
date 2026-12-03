@@ -211,13 +211,15 @@ a grant deleted since gave. And one `AsOf`'s read built keeps none but where tha
 stand: run once the read returns, it would read the tables as they are now by a time past, keeping
 what a grant expired since gave; and run within another installation's read at the same time,
 whose views it would find by the read's search_path, it would keep what the other's grants gave.
-So it keeps none but within a read of its own installation: the package's schema in one database
-of one database cluster, told apart by the oid of the views' schema, the oid of the database, and
-the cluster's system identifier, so another schema in the database, another database, one made
-from this one as its template too, as a database for each customer can be, and another cluster are
-each another installation. A physical copy of the cluster, as a replica promoted, keeps all three,
-and its history is this one's until it was promoted: build a condition on the server its query
-runs on.
+So it keeps none but within a read of its own installation: the package's schema in one database of
+one database cluster, told apart by the oid of the views' schema, the oid of the database, and the
+cluster's system identifier, so another schema in the database, another database, one made from this
+one as its template too, as a database for each customer can be, and another cluster are each
+another installation. A physical copy of the cluster keeps all three, a hot standby and a replica
+promoted alike, and its history is this one's only as far as it has replayed, or had when it was
+promoted: build a condition on the server its query runs on, as one built on a primary and run
+within a standby's read at the same time reads the standby's history, short of what it hasn't
+replayed.
 
 ## Policies
 

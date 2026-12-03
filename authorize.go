@@ -1578,8 +1578,9 @@ type Predicate struct {
 // one database of one database cluster, told apart by the views' schema's and the database's oids
 // and the cluster's system identifier. Run within another's read, as of another schema, or another
 // database, one made from this one as its template too, it would read the other's history. A
-// physical copy of the cluster, as a replica promoted, keeps all three, and its history is this
-// one's until it was promoted: so build a condition on the server it runs on.
+// physical copy of the cluster, a hot standby or a replica promoted, keeps all three, and its
+// history is this one's only as far as it has replayed, or had when promoted: so build a condition
+// on the server it runs on.
 // Column names are trusted host code; every value is an argument. It counts
 // only unconditional grants, and leaves out every resource a deny covers, conditional ones
 // included, so it never keeps one Authorize refuses: Reachable's Conditional and ConditionalExcept
