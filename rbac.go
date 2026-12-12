@@ -1238,12 +1238,13 @@ func (s typeSet) within(of typeSet) bool {
 // sessions, as AsOf's views stand in for the tables so, and so that path names the package's schema
 // first, before any schema another role may create in, after pg_catalog too: a table or function
 // named as one of the package's in a schema named before it is read in its place, as an empty
-// rbac_denies there lifting every deny, so Authorize allowed what one denied. A change refuses
-// such a session, and one whose temporary schema holds a table of a package's name, as ErrInvalid
-// naming what it found there, before it writes anything: its first statement, and its
-// transaction's first, check that the path finds every table and function it names in one schema.
-// A check, list or search doesn't, and reads what the path finds. Filter's condition alone names
-// them by schema (README, History, step 5).
+// rbac_denies there lifting every deny, so Authorize allowed what one denied. A change refuses such
+// a session, and one whose temporary schema holds a table of a package's name, as ErrInvalid naming
+// what it found there, and keeps nothing it wrote: its first statement, and its transaction's
+// first, check that the path finds every table and function it names in one schema, and where none
+// of the transaction's did, one more before it ends, whose rollback undoes what the change wrote, a
+// savepoint's under WithTx. A check, list or search doesn't, and reads what the path finds.
+// Filter's condition alone names them by schema (README, History, step 5).
 func New(db DB, cfg Config) (*Authorizer, error) {
 	if db == nil {
 		return nil, errors.New("rbac: nil DB")
@@ -1423,7 +1424,8 @@ func vocabulary(declared []Permission, given map[Permission]bool, roleTypes map[
 // Its statements find the package's tables by tx's search_path, which so names the package's schema
 // first, before any schema another role may create in, as New's DB's does (New): a table named as
 // one of the package's in a schema named before it, as an empty rbac_denies, is read in its place,
-// by a check, list or search, and a change refuses tx as ErrInvalid before it writes anything.
+// by a check, list or search, and a change refuses tx as ErrInvalid, keeping nothing it wrote there
+// (New).
 func (a *Authorizer) WithTx(tx pgx.Tx) *Authorizer {
 	// One AsOf gave reads its own transaction, whose views are the past: on another, it would read
 	// the tables as they are now.
