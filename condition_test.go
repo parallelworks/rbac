@@ -4457,11 +4457,11 @@ func TestParsingANumberCostsWhatItTakes(t *testing.T) {
 }
 
 // strconv skips an underscore between digits, so double() of 8.988_4656743115790396e307 took 29 µs
-// and was charged as 8.988. Built with Go 1.26, which this module allows, strconv parses a number
-// below the smallest normal double or near the largest digit by digit however short: 5e-324 took 14
-// µs and 4e308 30, charged 2. Each costs what parsing it may take, built with either version, and
-// one in range what it did. A literal's bound is what parsing it costs, not what any string of its
-// length may.
+// and was charged as 8.988. Built with Go 1.26, which this module allowed until it required Go
+// 1.27, strconv parsed a number below the smallest normal double or near the largest digit by digit
+// however short: 5e-324 took 14 µs and 4e308 30, charged 2. Each still costs what parsing it took
+// there, though Go 1.27 parses it at once, and one in range what it did. A literal's bound is what
+// parsing it costs, not what any string of its length may.
 func TestParsingAnyNumberCostsWhatItMayTake(t *testing.T) {
 	charges := parsingCharges(t)
 	for _, c := range []struct {
