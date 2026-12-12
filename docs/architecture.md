@@ -2333,26 +2333,28 @@ found by `to_regclass`, as a statement finds it, through the syscache, and their
 scan of `pg_class` by oid; each function as the one of its signature in the schema the tables are
 in, by `pg_proc`'s unique index, which must be the only one of its name the path finds
 (`to_regproc`), else the others of its name are read, and one in a schema named before it, of its
-very parameters or of those and more, defaulted, is found apart: a call naming the package's
-parameters alone takes the one the path finds first of either, though the package's of its own
-signature is still visible by `pg_function_is_visible`, and one of `rbac_tenant_keys` giving no key
-had `DeletePrincipalEverywhere` leave the principal exempt from a deny; else `to_regprocedure`
-parses the signature, where the tables' schema holds none. Found by name among every schema holding
-one, as a walk of `current_schemas(true)` or a look-up by name and argument types does, the cost
-grew with the installations in the database, 380 µs beside 178 of them, and parsing four signatures
-cost 60 µs; a schema's name is read only for a refusal, as a join to `pg_namespace` read every
-schema. It costs some 90 to 100 µs, as a column of the first statement the change sends anyway, the
-one setting its planner settings (`settingBatch`), so no round trip: a flag on the change's
-Authorizer (`forChange`, `guarded`), shared by its copies, has the first batch of its method forms
-(`batchMode`) add it, and `begin` raises it again for the transaction's first, as on a pool the
-statements before ran on another connection, whose path a host can set apart. Where no batch of the
-transaction's took it, it runs on its own before the transaction ends, whose rollback undoes what
-the change wrote. It finds a table in the session's temporary schema, which a path searches first
-unless it names it, but `PruneHistory`'s (`pruneShadowsSQL`), which names history by the current
-schema and no other table, passes over the temporary schema and checks the current schema instead.
-As of a time, where the views must stand in for the tables, no change runs, and none checks
-(`writable`). A check, list or search doesn't check: it would add about a third of `Authorize`'s
-290 µs.
+very parameters, of those and more, defaulted, or variadic, whose elements stand for the package
+function's last parameters, is found apart: a call naming the package's parameters alone takes the
+one the path finds first of any, as each takes those very argument types, though the package's of
+its own signature is still visible by `pg_function_is_visible`. One of `rbac_tenant_keys` giving no
+key had `DeletePrincipalEverywhere` leave the principal exempt from a deny, and one of
+`rbac_expired_through(VARIADIC timestamptz[])` had `DeleteExpired` record no time it deleted by;
+else `to_regprocedure` parses the signature, where the tables' schema holds none. Found by name
+among every schema holding one, as a walk of `current_schemas(true)` or a look-up by name and
+argument types does, the cost grew with the installations in the database, 380 µs beside 178 of
+them, and parsing four signatures cost 60 µs; a schema's name is read only for a refusal, as a join
+to `pg_namespace` read every schema. It costs some 90 to 100 µs, as a column of the first statement
+the change sends anyway, the one setting its planner settings (`settingBatch`), so no round trip: a
+flag on the change's Authorizer (`forChange`, `guarded`), shared by its copies, has the first batch
+of its method forms (`batchMode`) add it, and `begin` raises it again for the transaction's first,
+as on a pool the statements before ran on another connection, whose path a host can set apart. Where
+no batch of the transaction's took it, it runs on its own before the transaction ends, whose
+rollback undoes what the change wrote. It finds a table in the session's temporary schema, which a
+path searches first unless it names it, but `PruneHistory`'s (`pruneShadowsSQL`), which names
+history by the current schema and no other table, passes over the temporary schema and checks the
+current schema instead. As of a time, where the views must stand in for the tables, no change runs,
+and none checks (`writable`). A check, list or search doesn't check: it would add about a third of
+`Authorize`'s 290 µs.
 
 ## Bounds
 

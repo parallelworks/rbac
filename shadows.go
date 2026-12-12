@@ -47,12 +47,15 @@ var shadowFunctions = []struct{ name, args, signature string }{
 // function as the one of its signature in the schema the tables are in, which must be the only one
 // of its name the path finds (to_regproc): found among every schema holding one, its cost would
 // grow with the installations in the database. Only where it isn't are the others of its name read,
-// and one in a schema the path names before it, of its very signature or of its parameters and more
-// defaulted, found apart: a call naming the package's parameters alone takes the one the path finds
-// first of either, though the package's of its own signature is still visible
-// (pg_function_is_visible); else the one to_regprocedure finds by the signature, where the tables'
-// schema holds none. Neither costs a read of a catalog's rows by name on a session that finds the
-// package's alone: a schema's name is read only for a refusal.
+// and one in a schema the path names before it, of its very signature, of its parameters and more
+// defaulted, or variadic, whose last parameter's elements stand for the package's last parameters,
+// found apart: a call naming the package's parameters alone takes the one the path finds first of
+// any, as each takes those very argument types, though the package's of its own signature is still
+// visible (pg_function_is_visible). One of rbac_expired_through(VARIADIC timestamptz[]) was so called
+// in place of the package's, and DeleteExpired recorded no time it deleted by, unrefused. Else the
+// one to_regprocedure finds by the signature, where the tables' schema holds none. Neither costs a
+// read of a catalog's rows by name on a session that finds the package's alone: a schema's name is
+// read only for a refusal.
 var shadowsSQL = shadowsQuery(false)
 
 // pruneShadowsSQL is shadowsSQL for PruneHistory, which names history by the current schema, and
@@ -87,7 +90,11 @@ func shadowsQuery(prune bool) string {
 	          AND q.pronamespace OPERATOR(pg_catalog.<>) pg_catalog.pg_my_temp_schema()
 	          AND (q.proargtypes OPERATOR(pg_catalog.=) f.args::pg_catalog.oidvector
 	            OR q.pronargs OPERATOR(pg_catalog.-) q.pronargdefaults OPERATOR(pg_catalog.<=) f.n
-	              AND pg_catalog.starts_with(q.proargtypes::pg_catalog.text, f.args OPERATOR(pg_catalog.||) ' '))
+	              AND pg_catalog.starts_with(q.proargtypes::pg_catalog.text, f.args OPERATOR(pg_catalog.||) ' ')
+	            OR q.provariadic OPERATOR(pg_catalog.<>) 0::pg_catalog.oid AND q.pronargs OPERATOR(pg_catalog.<=) f.n
+	              AND NOT EXISTS (SELECT FROM pg_catalog.generate_series(0, f.n OPERATOR(pg_catalog.-) 1) AS a(i)
+	                WHERE (pg_catalog.string_to_array(f.args, ' ')::pg_catalog.oid[])[a.i OPERATOR(pg_catalog.+) 1] OPERATOR(pg_catalog.<>)
+	                  CASE WHEN a.i OPERATOR(pg_catalog.<) (q.pronargs OPERATOR(pg_catalog.-) 1) THEN q.proargtypes[a.i] ELSE q.provariadic END))
 	          AND pg_catalog.array_position(pg_catalog.current_schemas(true), s.nspname) OPERATOR(pg_catalog.<)
 	            pg_catalog.array_position(pg_catalog.current_schemas(true), (SELECT h.nspname FROM pg_catalog.pg_namespace h
 	              WHERE h.oid OPERATOR(pg_catalog.=) p.pronamespace))

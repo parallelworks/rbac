@@ -53,6 +53,18 @@ var defaultedObjects = map[string]string{
 		LANGUAGE sql AS 'SELECT'`,
 }
 
+// Overloads of the package's functions ending in a variadic parameter whose elements are of the
+// package function's last parameter's type, doing nothing: a call naming the package's parameters
+// takes the one in the schema the search_path names first, as its expansion takes those very types.
+// rbac_tenant_keys and rbac_changes_grants end in an array, which no variadic parameter expands to.
+// %[1]s names the schema.
+var variadicObjects = map[string]string{
+	"rbac_group_members": `CREATE FUNCTION %[1]s.rbac_group_members(tenant text, groups text[], at timestamptz, principals text[],
+		VARIADIC standing boolean[]) RETURNS TABLE (group_id text, principal text, guest boolean) STABLE LANGUAGE sql
+		AS 'SELECT NULL::text, NULL::text, false WHERE false'`,
+	"rbac_expired_through": `CREATE FUNCTION %[1]s.rbac_expired_through(VARIADIC through timestamptz[]) RETURNS void LANGUAGE sql AS 'SELECT'`,
+}
+
 // shadowSchema makes a schema of the test's own, dropped as it ends, failed or not, and returns it
 // and the package's, quoted, and a pool whose sessions name it before the package's schema where
 // before, or after it.
@@ -190,6 +202,11 @@ func TestAChangeIgnoresPackageNamesInASchemaAfterItsOwn(t *testing.T) {
 	for object, def := range defaultedObjects {
 		if _, err := h.pool.Exec(t.Context(), fmt.Sprintf(def, shadow)); err != nil {
 			t.Fatalf("%s with a defaulted parameter: %v", object, err)
+		}
+	}
+	for object, def := range variadicObjects {
+		if _, err := h.pool.Exec(t.Context(), fmt.Sprintf(def, shadow)); err != nil {
+			t.Fatalf("%s with a variadic parameter: %v", object, err)
 		}
 	}
 	after, err := rbac.New(pool, h.cfg)
@@ -378,4 +395,79 @@ var defaultedSignatures = map[string]string{
 	"rbac_group_members":   "text, text[], timestamptz, text[], boolean, int[]",
 	"rbac_changes_grants":  "text[], int",
 	"rbac_expired_through": "timestamptz, int",
+}
+
+// A function of a package function's name ending in a variadic parameter of the package function's
+// last parameter's type, in a schema the search_path names before the package's, is what a call
+// naming the package's parameters takes, as its expansion takes those very types: one of
+// rbac_expired_through doing nothing had DeleteExpired delete what had expired and record no time it
+// deleted by, and one of rbac_group_members giving no member had DeleteGroup find no activation
+// resting on the group, and neither refused. A change refuses such a session as invalid, naming the
+// function and where it was found, and one named after the package's refuses nothing
+// (TestAChangeIgnoresPackageNamesInASchemaAfterItsOwn).
+func TestAChangeRefusesAVariadicOverloadACallTakesOverAPackageFunction(t *testing.T) {
+	tenantGroups := rbac.RoleDefinition{ID: "tenant.groups", Permissions: []rbac.Permission{rbac.ManageGroups}, ResourceTypes: []string{rbac.TenantScope}}
+	h := setup(t, func(c *rbac.Config) { c.Catalog = append(slices.Clone(c.Catalog), tenantGroups) })
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+	h.seed(t, grant(rbac.TenantRoot("t1"), tenantGroups.ID, rbac.User, "admin"))
+	admin := h.as(t, "admin")
+	h.groups(t, "crew")
+	// A grant that expired an hour ago, by the database's clock and the call's.
+	if _, err := h.pool.Exec(ctx, `INSERT INTO rbac_grants (tenant, scope_type, scope_id, principal_kind, principal_id, role, expires_at)
+		VALUES ('t1', 'cluster', 'c1', 'user', 'gone', 'cluster.login', pg_catalog.now() - interval '1 hour')`); err != nil {
+		t.Fatal(err)
+	}
+	h.now = time.Now()
+	shadow, pkg, pool := shadowSchema(t, h, true)
+	onShadow, err := rbac.New(pool, h.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// left is how many grants, recorded times DeleteExpired deleted by, and groups the package holds.
+	left := func() (grants, expired, groups int) {
+		t.Helper()
+		if err := h.pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM `+pkg+`.rbac_grants WHERE principal = 'user:gone'),
+			(SELECT count(*) FROM `+pkg+`.rbac_expired), (SELECT count(*) FROM `+pkg+`.rbac_groups WHERE id = 'crew')`).Scan(&grants, &expired, &groups); err != nil {
+			t.Fatal(err)
+		}
+		return grants, expired, groups
+	}
+	for _, object := range slices.Sorted(maps.Keys(variadicObjects)) {
+		if _, err := h.pool.Exec(ctx, fmt.Sprintf(variadicObjects[object], shadow)); err != nil {
+			t.Fatal(err)
+		}
+		before := historyRows(ctx, t, h, pkg)
+		for name, call := range map[string]func() error{
+			"DeleteExpired": func() error { return second(onShadow.DeleteExpired(ctx)) },
+			"DeleteGroup":   func() error { return onShadow.DeleteGroup(ctx, admin, "t1", "crew") },
+		} {
+			if err := call(); !errors.Is(err, rbac.ErrInvalid) || !strings.Contains(err.Error(), object+" in schema "+shadow) {
+				t.Errorf("%s with %s of a variadic parameter in schema %s: %v", name, object, shadow, err)
+			}
+		}
+		if grants, expired, groups := left(); grants != 1 || expired != 0 || groups != 1 || historyRows(ctx, t, h, pkg) != before {
+			t.Errorf("with %s of a variadic parameter in schema %s, the changes left %d expired grants, %d times deleted by, %d groups, and wrote %d records",
+				object, shadow, grants, expired, groups, historyRows(ctx, t, h, pkg)-before)
+		}
+		if _, err := h.pool.Exec(ctx, `DROP FUNCTION `+shadow+`.`+object+`(`+variadicSignatures[object]+`)`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// With none, both are made, and DeleteExpired records the time it deleted by.
+	if _, err := onShadow.DeleteExpired(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := onShadow.DeleteGroup(ctx, admin, "t1", "crew"); err != nil {
+		t.Fatal(err)
+	}
+	if grants, expired, groups := left(); grants != 0 || expired != 1 || groups != 0 {
+		t.Errorf("with nothing found apart, the changes left %d expired grants, %d times deleted by and %d groups", grants, expired, groups)
+	}
+}
+
+// variadicSignatures are the parameter types of variadicObjects, to drop each.
+var variadicSignatures = map[string]string{
+	"rbac_group_members":   "text, text[], timestamptz, text[], boolean[]",
+	"rbac_expired_through": "timestamptz[]",
 }
