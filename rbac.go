@@ -1154,7 +1154,10 @@ type Authorizer struct {
 	asOfViews    uint32
 	history      string
 	schema       string
-	roles        map[Role]RoleDefinition
+	// shadows, on a change's Authorizer, is set until a statement of the change has checked that the
+	// session finds the package's tables and functions in one schema (changing).
+	shadows *bool
+	roles   map[Role]RoleDefinition
 	// roleSets are the built-in roles' permissions and types as sets.
 	roleSets   map[Role]roleSet
 	containers map[string]bool
@@ -1739,7 +1742,7 @@ func queryByIndexes(ctx context.Context, q DB, sql string, args ...any) (pgx.Row
 
 // queryByIndexes is queryByIndexes for a call of a, which reads as of a time where a is AsOf's.
 func (a *Authorizer) queryByIndexes(ctx context.Context, q DB, sql string, args ...any) (pgx.Rows, error) {
-	return plannedQueryOf(ctx, a.asOf, q, indexed, sql, args...)
+	return plannedQueryOf(ctx, a.batchMode(), q, indexed, sql, args...)
 }
 
 // queryRowIndexed is queryIndexed of a statement read for one row, as QueryRow reads it.
@@ -1753,16 +1756,16 @@ func (a *Authorizer) queryRowIndexed(ctx context.Context, q DB, sql string, args
 // is read, so the error that statement or the batch meets is theirs. It reads as the present
 // (plannedStepsOf).
 func plannedQuery(ctx context.Context, q DB, settings []setting, sql string, args ...any) (pgx.Rows, error) {
-	return plannedQueryOf(ctx, false, q, settings, sql, args...)
+	return plannedQueryOf(ctx, batchMode{}, q, settings, sql, args...)
 }
 
 // plannedQuery is plannedQuery for a call of a, which reads as of a time where a is AsOf's.
 func (a *Authorizer) plannedQuery(ctx context.Context, q DB, settings []setting, sql string, args ...any) (pgx.Rows, error) {
-	return plannedQueryOf(ctx, a.asOf, q, settings, sql, args...)
+	return plannedQueryOf(ctx, a.batchMode(), q, settings, sql, args...)
 }
 
-// plannedQueryOf is plannedQuery, reading as of a time where past, as plannedStepsOf.
-func plannedQueryOf(ctx context.Context, past bool, q DB, settings []setting, sql string, args ...any) (pgx.Rows, error) {
+// plannedQueryOf is plannedQuery, reading as how says, as plannedStepsOf.
+func plannedQueryOf(ctx context.Context, how batchMode, q DB, settings []setting, sql string, args ...any) (pgx.Rows, error) {
 	batcher, ok := q.(interface {
 		SendBatch(context.Context, *pgx.Batch) pgx.BatchResults
 	})
@@ -1771,7 +1774,7 @@ func plannedQueryOf(ctx context.Context, past bool, q DB, settings []setting, sq
 		if err != nil {
 			return nil, err
 		}
-		rows, err := plannedQueryOf(ctx, past, tx, settings, sql, args...)
+		rows, err := plannedQueryOf(ctx, how, tx, settings, sql, args...)
 		if err != nil {
 			return nil, rollingBack(ctx, tx, err)
 		}
@@ -1782,7 +1785,7 @@ func plannedQueryOf(ctx context.Context, past bool, q DB, settings []setting, sq
 			return released(tx, finish(ctx, tx.Commit), false)
 		}}, nil
 	}
-	br := batcher.SendBatch(ctx, settingBatch(!past, settings, stmt(nil, sql, args...)))
+	br := batcher.SendBatch(ctx, settingBatch(how, settings, stmt(nil, sql, args...)))
 	// The first error the batch meets is the one returned, as closing it meets it again.
 	closing := func(err error) error {
 		if cerr := br.Close(); err == nil {
@@ -1790,7 +1793,7 @@ func plannedQueryOf(ctx context.Context, past bool, q DB, settings []setting, sq
 		}
 		return err
 	}
-	if err := settingsSet(br, !past); err != nil {
+	if err := settingsSet(br, how); err != nil {
 		return nil, closing(err)
 	}
 	rows, err := br.Query()
@@ -1879,30 +1882,30 @@ func stmt(read func(pgx.Rows) error, sql string, args ...any) statement {
 // descending any index, and a session keeps the plan until the table is analyzed again, by when it
 // can have grown by thousands of pages: only the setting pins such a plan to an index.
 func byIndexes(ctx context.Context, tx DB, stmts ...statement) error {
-	return byIndexesOf(ctx, false, tx, stmts...)
+	return byIndexesOf(ctx, batchMode{}, tx, stmts...)
 }
 
 // byIndexes is byIndexes for a call of a, which reads as of a time where a is AsOf's.
 func (a *Authorizer) byIndexes(ctx context.Context, tx DB, stmts ...statement) error {
-	return byIndexesOf(ctx, a.asOf, tx, stmts...)
+	return byIndexesOf(ctx, a.batchMode(), tx, stmts...)
 }
 
-func byIndexesOf(ctx context.Context, past bool, tx DB, stmts ...statement) error {
+func byIndexesOf(ctx context.Context, how batchMode, tx DB, stmts ...statement) error {
 	if len(stmts) == 0 {
 		return nil
 	}
-	return plannedStepsOf(ctx, past, tx, indexed, stmts...)
+	return plannedStepsOf(ctx, how, tx, indexed, stmts...)
 }
 
 // planned runs sql on q with settings for its plan alone, and hands its rows to read, in one round
 // trip (plannedStepsOf), as the present.
 func planned(ctx context.Context, q DB, settings []setting, read func(pgx.Rows) error, sql string, args ...any) error {
-	return plannedStepsOf(ctx, false, q, settings, stmt(read, sql, args...))
+	return plannedStepsOf(ctx, batchMode{}, q, settings, stmt(read, sql, args...))
 }
 
 // planned is planned for a call of a, which reads as of a time where a is AsOf's.
 func (a *Authorizer) planned(ctx context.Context, q DB, settings []setting, read func(pgx.Rows) error, sql string, args ...any) error {
-	return plannedStepsOf(ctx, a.asOf, q, settings, stmt(read, sql, args...))
+	return plannedStepsOf(ctx, a.batchMode(), q, settings, stmt(read, sql, args...))
 }
 
 // plannedStepsOf runs stmts on q, in order, with settings for their plans alone, and hands each
@@ -1916,19 +1919,19 @@ func (a *Authorizer) planned(ctx context.Context, q DB, settings []setting, read
 // sends no batch, it runs in a savepoint of what its Begin begins. Nothing runs on the session
 // between the batch's statements, so no other read, of this schema's tables or another's, can change
 // the variables in between; a variable of each call of its own would add one more to the session for
-// good at every call. It reads as of a time only where past: for the Authorizer AsOf's read is
+// good at every call. It reads as of a time only where how.past: for the Authorizer AsOf's read is
 // given, and AsOf's own checks of its transaction, alone. Every other refuses a transaction AsOf's
 // settings stand in (settingsSet), whatever DB it was given: one a hook makes with New or WithTx of
 // the transaction the read's calls give it, of a DB wrapping that, or of a savepoint it begins there,
 // would read the time's rows by the present clock, as a grant deleted since allowing.
-func plannedStepsOf(ctx context.Context, past bool, q DB, settings []setting, stmts ...statement) (err error) {
+func plannedStepsOf(ctx context.Context, how batchMode, q DB, settings []setting, stmts ...statement) (err error) {
 	batcher, ok := q.(interface {
 		SendBatch(context.Context, *pgx.Batch) pgx.BatchResults
 	})
 	if !ok {
-		return savepoint(ctx, q, func(tx pgx.Tx) error { return plannedStepsOf(ctx, past, tx, settings, stmts...) })
+		return savepoint(ctx, q, func(tx pgx.Tx) error { return plannedStepsOf(ctx, how, tx, settings, stmts...) })
 	}
-	br := batcher.SendBatch(ctx, settingBatch(!past, settings, stmts...))
+	br := batcher.SendBatch(ctx, settingBatch(how, settings, stmts...))
 	var rows pgx.Rows
 	defer func() {
 		if rows != nil {
@@ -1938,7 +1941,7 @@ func plannedStepsOf(ctx context.Context, past bool, q DB, settings []setting, st
 			err = cerr
 		}
 	}()
-	if err := settingsSet(br, !past); err != nil {
+	if err := settingsSet(br, how); err != nil {
 		return err
 	}
 	for _, s := range stmts {
@@ -1969,7 +1972,7 @@ var unconverted = setting{"client_encoding", "UTF8"}
 
 // settingBatch is a batch setting settings, exactly and unconverted, keeping each one's value in a
 // variable of the package's own, running stmts, and putting each back.
-func settingBatch(live bool, settings []setting, stmts ...statement) *pgx.Batch {
+func settingBatch(how batchMode, settings []setting, stmts ...statement) *pgx.Batch {
 	settings = append(slices.Clone(settings), exactly, unconverted)
 	set, put, names := make([]string, len(settings)), make([]string, len(settings)), make([]any, 0, len(settings))
 	values := make([]any, 0, 2*len(settings))
@@ -1978,8 +1981,11 @@ func settingBatch(live bool, settings []setting, stmts ...statement) *pgx.Batch 
 		put[i] = fmt.Sprintf("pg_catalog.set_config($%d, pg_catalog.current_setting('rbac.' || $%[1]d), true)", i+1)
 		values, names = append(values, s.name, s.value), append(names, s.name)
 	}
-	if live {
+	if !how.past {
 		set = append(set, `coalesce(pg_catalog.current_setting('rbac.as_of', true), '')`)
+	}
+	if how.shadows != nil {
+		set = append(set, shadowsSQL)
 	}
 	b := &pgx.Batch{}
 	b.Queue(`SELECT `+strings.Join(set, ", "), values...)
@@ -1995,8 +2001,11 @@ func settingBatch(live bool, settings []setting, stmts ...statement) *pgx.Batch 
 // or its read left open, which AsOf says (ErrRollback), keeps its settings, and every table is then
 // read as it was, a grant deleted since allowing as before. So a call that isn't AsOf's refuses that
 // transaction, in the statement it sends first anyway, rather than read the past as the present.
-func settingsSet(br pgx.BatchResults, live bool) error {
-	if !live {
+// And where how.shadows is set, as for a change's first statement, before its transaction and in
+// it, it reads too where the session finds the package's tables and functions (shadowsSQL), and
+// refuses one that finds them apart, clearing how.shadows where it doesn't.
+func settingsSet(br pgx.BatchResults, how batchMode) error {
+	if how.past && how.shadows == nil {
 		_, err := br.Exec()
 		return err
 	}
@@ -2005,9 +2014,20 @@ func settingsSet(br pgx.BatchResults, live bool) error {
 		return err
 	}
 	past := false
+	var found []string
 	if rows.Next() {
 		values := rows.RawValues()
-		past = len(values[len(values)-1]) > 0
+		n := len(values)
+		if how.shadows != nil {
+			dest := make([]any, n)
+			dest[n-1] = &found
+			if err := rows.Scan(dest...); err != nil {
+				rows.Close()
+				return err
+			}
+			n--
+		}
+		past = !how.past && len(values[n-1]) > 0
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
@@ -2015,6 +2035,12 @@ func settingsSet(br pgx.BatchResults, live bool) error {
 	}
 	if past {
 		return errReadingThePast
+	}
+	if how.shadows != nil {
+		if found != nil {
+			return shadowed(found)
+		}
+		*how.shadows = false
 	}
 	return nil
 }

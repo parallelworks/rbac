@@ -516,7 +516,7 @@ func canonicalSQL(col string) string {
 // that reads the action, which counts once for each (Condition), would leave theirs costing more
 // than a check may spend, as granting it so would be refused.
 func (a *Authorizer) SetRole(ctx context.Context, actor Subject, tenant string, r RoleDefinition) (err error) {
-	a = a.still()
+	a = a.forChange()
 	defer a.refused(ctx, &err, tenant, actor.Principal, "SetRole")
 	defer conflicting(&err)
 	if !validID(tenant) {
@@ -720,7 +720,7 @@ func (a *Authorizer) tenantBuckets(ctx context.Context, q DB, tenant string, id 
 // tenant, or granted meanwhile on a scope of a type the constraints weren't asked about, or where a
 // deny below the tenant came to bind the actor meanwhile, is refused, as in SetRole.
 func (a *Authorizer) DeleteRole(ctx context.Context, actor Subject, tenant string, id Role) (err error) {
-	a = a.still()
+	a = a.forChange()
 	defer a.refused(ctx, &err, tenant, actor.Principal, "DeleteRole")
 	defer conflicting(&err)
 	if !validID(tenant) || !isCustom(id) || !validText(string(id)) {

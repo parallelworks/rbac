@@ -192,7 +192,7 @@ func keptAgain[T any](set []T, now time.Time, check func(T, time.Time) error) er
 // left behind; under WithTx, roll the host's transaction back and run it again, as for any
 // conflict.
 func (a *Authorizer) SetMemberships(ctx context.Context, actor Principal, tenant string, ms []Membership) (err error) {
-	a = a.still()
+	a = a.forChange()
 	defer a.refused(ctx, &err, tenant, actor, "SetMemberships")
 	defer conflicting(&err)
 	if !validID(tenant) {
@@ -457,7 +457,7 @@ func checkGroup(g GroupDefinition) error {
 // by its label, nor by the group's, as Config.ResourceOf gives the group. A group from a source the
 // host owns (Config.Sources) only the host changes, with ImportGroups.
 func (a *Authorizer) SetGroup(ctx context.Context, actor Subject, tenant string, g GroupDefinition) (err error) {
-	a = a.still()
+	a = a.forChange()
 	defer a.refused(ctx, &err, tenant, actor.Principal, "SetGroup")
 	defer conflicting(&err)
 	if !validID(tenant) {
@@ -510,7 +510,7 @@ func (a *Authorizer) SetGroup(ctx context.Context, actor Subject, tenant string,
 // the tenant made, from one of Config.Sources, removes the members it has from no source of the
 // host's, which ChangeEvent.Left reports.
 func (a *Authorizer) ImportGroups(ctx context.Context, actor Principal, tenant string, groups []GroupDefinition) (err error) {
-	a = a.still()
+	a = a.forChange()
 	defer a.refused(ctx, &err, tenant, actor, "ImportGroups")
 	defer conflicting(&err)
 	if !validID(tenant) {
@@ -649,7 +649,7 @@ func upsertGroups(ctx context.Context, tx pgx.Tx, tenant string, actor Principal
 // Config.ResourceOf and the constraints nothing of it; one the host no longer has (ErrNotFound) it
 // reads as unlabeled, as a removal reads any scope.
 func (a *Authorizer) DeleteGroup(ctx context.Context, actor Subject, tenant, id string) (err error) {
-	a = a.still()
+	a = a.forChange()
 	defer a.refused(ctx, &err, tenant, actor.Principal, "DeleteGroup")
 	defer conflicting(&err)
 	if !validID(tenant) || !validGroupID(id) {
@@ -928,7 +928,7 @@ func (a *Authorizer) unrested(ctx context.Context, tx pgx.Tx, tenant, id string,
 // rather than activate without approval. The activations its members made through it, or a group
 // it is in, are cut short or end, as by their leaving it, which DeleteGroup refuses instead.
 func (a *Authorizer) DeleteGroups(ctx context.Context, actor Principal, tenant string, ids []string) (err error) {
-	a = a.still()
+	a = a.forChange()
 	defer a.refused(ctx, &err, tenant, actor, "DeleteGroups")
 	defer conflicting(&err)
 	if len(ids) > MaxBindings {
@@ -1346,7 +1346,7 @@ func keyedAll(members []Member) error {
 // or to end sooner, asks about what it gains, as Import asks about a grant to an identity that isn't
 // a member, and is refused under the locks, as an identity that isn't a member is.
 func (a *Authorizer) ImportMembers(ctx context.Context, actor Principal, tenant string, members []Member) (err error) {
-	a = a.still()
+	a = a.forChange()
 	defer a.refused(ctx, &err, tenant, actor, "ImportMembers")
 	defer conflicting(&err)
 	if !validID(tenant) {
@@ -1627,7 +1627,7 @@ func (a *Authorizer) placesBounded(ctx context.Context, tx pgx.Tx, tenant string
 // constraints again about the scope, and the actor's grants and denies on its path, all such
 // scopes' in one read.
 func (a *Authorizer) ChangeMembers(ctx context.Context, actor Subject, tenant string, add, remove []Member) (err error) {
-	a = a.still()
+	a = a.forChange()
 	defer a.refused(ctx, &err, tenant, actor.Principal, "ChangeMembers")
 	defer conflicting(&err)
 	if !validID(tenant) {
@@ -3142,7 +3142,7 @@ var nestingDepths = `
 // makes of an actor, so no constraint or deny freezing changes to grants stops it, as none stops
 // DeleteGrants.
 func (a *Authorizer) DeleteMembers(ctx context.Context, actor Principal, tenant string, members []Member) (err error) {
-	a = a.still()
+	a = a.forChange()
 	defer a.refused(ctx, &err, tenant, actor, "DeleteMembers")
 	defer conflicting(&err)
 	if !validID(tenant) {

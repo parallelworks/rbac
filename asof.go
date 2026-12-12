@@ -370,7 +370,7 @@ func noViews(ctx context.Context, q DB, schema string) error {
 // too, it reads as of the time (plannedStepsOf), though it reads only the catalog.
 func (s standIns) stand(ctx context.Context, q DB) error {
 	var refused bool
-	if err := plannedStepsOf(ctx, true, q, nil, stmt(into(&refused), `SELECT coalesce((SELECT `+planted("n", "(SELECT h.oid FROM pg_catalog.pg_namespace h WHERE h.nspname = $2)")+`
+	if err := plannedStepsOf(ctx, batchMode{past: true}, q, nil, stmt(into(&refused), `SELECT coalesce((SELECT `+planted("n", "(SELECT h.oid FROM pg_catalog.pg_namespace h WHERE h.nspname = $2)")+`
 		FROM pg_catalog.pg_namespace n WHERE n.oid = $1), true)`, s.id, s.schema)); err != nil {
 		return err
 	}
