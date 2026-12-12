@@ -2330,6 +2330,28 @@ name in a schema named before it, after pg_catalog too, is read in its place, wh
 `rbac_denies` lifted every deny. `Filter`'s condition alone runs in a session of the host's, whose
 path the package doesn't set, so it names them by the package's schema (Filter).
 
+A change can't name them by a schema, or the views couldn't stand in for them, so it refuses a
+session that finds them apart, before it writes anything (`shadowsSQL`, shadows.go). Each table is
+found by `to_regclass`, as a statement finds it, through the syscache, and their schemas read in
+one scan of `pg_class` by oid; each function as the one of its signature in the schema the tables
+are in, by `pg_proc`'s unique index, which must be the one the path finds first
+(`pg_function_is_visible`), else by `to_regprocedure`, which parses the signature and runs only
+then. Found by name among every schema holding one, as a walk of `current_schemas(true)` or a look-up
+by name and argument types does, the cost grew with the installations in the database, 380 µs
+beside 178 of them, and parsing four signatures cost 60 µs; a schema's name is read only for a
+refusal, as a join to `pg_namespace` read every schema. It costs some 85 µs, as a column of the
+first statement the change sends anyway, the one setting its planner settings (`settingBatch`), so
+no round trip: a flag on the change's Authorizer (`forChange`, `guarded`), shared by its copies, has
+the first batch of its method forms (`batchMode`) add it, and `begin` raises it again for the
+transaction's first, as on a pool the statements before ran on another connection, whose path a
+host can set apart. Where no batch of the transaction's took it, it runs on its own before the
+transaction ends, whose rollback undoes what the change wrote. It finds a table in the session's
+temporary schema, which a path searches first unless it names it, but `PruneHistory`'s
+(`pruneShadowsSQL`), which names history by the current schema and no other table, passes over the
+temporary schema and checks the current schema instead. As of a time, where the views must stand in
+for the tables, no change runs, and none checks (`writable`). A check, list or search doesn't check:
+it would add about a third of `Authorize`'s 290 µs.
+
 ## Bounds
 
 Every input that could grow without limit is bounded, so no call's cost depends on what a tenant

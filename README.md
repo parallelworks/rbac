@@ -1399,19 +1399,31 @@ have the server load a library or run a program of its choosing; and:
    transaction given to `WithTx` and any DB given to `New`, names the package's schema first, as its
    current one (step 4), before any schema another role may create in, after pg_catalog too. One
    named before it holding a table or function named as one of the package's has it read in its
-   place, in checks, lists and changes alike: an empty `rbac_denies` there lifts every deny, so
+   place in checks, lists and searches: an empty `rbac_denies` there lifts every deny, so
    `Authorize` allows what one denies; `History` and `Export`, which name history by the current
-   schema, read a schema named first, as step 4 says. `Filter`'s condition, which runs in a session
-   of the host's, names them by the package's schema instead ([Lists](#lists)), so that session
-   needs only this step's rule for schemas before pg_catalog.
+   schema, read a schema named first, as step 4 says. A change refuses such a session, before it
+   writes anything, as `rbac.ErrInvalid` naming each table or function it found apart and the
+   schema it found it in: its first statement, and its transaction's first, check that the path
+   finds every table and function the change names in one schema, and none in the session's
+   temporary schema, which a path searches first unless it names it. Where it didn't, an empty
+   `rbac_denies` there had `Apply` grant what a deny on its scope removed from its actor, into the
+   package's `rbac_grants`. `PruneHistory` checks so too, but for the temporary schema, as it names
+   history, and no other table, by the current schema, which it must find the package's tables in.
+   A schema after the package's is never read, so its tables and functions of the package's names
+   refuse nothing. The check costs a change two catalog lookups of some 85 µs, below what one
+   change's time varies by; on a check, list or search it would add about a third, so these don't
+   make it, and rely on the path. `Filter`'s condition, which runs in a session of the host's,
+   names them by the package's schema instead ([Lists](#lists)), so that session needs only this
+   step's rule for schemas before pg_catalog.
 
 A role that may create temporary tables, as every role may unless `TEMPORARY` is revoked from
 `PUBLIC`, reads its session's own tables and types before any schema's of the same name until it
 ends, which in a pool can be long after the call that made one. One named as a package's table
-stands in for it in that session, whose checks are the role's own to make, but for `AsOf`'s, which
-read their views first; `History`, `Export` and `PruneHistory`, and `AsOf`'s checks of history, name
-history's table by the package's schema and their types by pg_catalog's, so none stands in for them,
-and refuse a search_path that names pg_temp first. And history's triggers find history beside the
+stands in for it in that session's checks, which are the role's own to make, but for `AsOf`'s,
+which read their views first, and a change refuses that session (step 5); `History`, `Export` and
+`PruneHistory`, and `AsOf`'s checks of history, name history's table by the package's schema and
+their types by pg_catalog's, so none stands in for them, and refuse a search_path that names pg_temp
+first. And history's triggers find history beside the
 table each fires on, whatever the schema is named, or refuse the row where their search_path can't
 name that schema, before they read a table or call anything by it: so none stands in for the history
 a change is recorded in, or a prune checked against, and nothing such a table runs, as its row
