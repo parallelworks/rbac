@@ -8,9 +8,10 @@ just-in-time access, in the shape of cloud IAM.
 go get github.com/parallelworks/rbac
 ```
 
-It needs Go 1.27.5 or later, as earlier Go 1.27 releases decode JSON with a denial of service its
-code calls (GO-2026-7038), and is tested on PostgreSQL 18. It runs in FIPS 140-3 mode: it uses no
-cryptography outside the Go standard library.
+It needs Go 1.27.5 or later and is tested on PostgreSQL 18. Earlier Go 1.27 releases hold a denial
+of service in encoding/json's decoding (GO-2026-7038), which govulncheck reports this package's
+calls reaching, though no input of a host's reaches it: the package parses the JSON a host passes
+itself. It runs in FIPS 140-3 mode: it uses no cryptography outside the Go standard library.
 
 [Architecture](docs/architecture.md) maps how it works, with diagrams of its data, checks, changes,
 lists and history.
