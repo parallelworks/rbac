@@ -1415,11 +1415,11 @@ have the server load a library or run a program of its choosing; and:
    checks so too, but for the temporary schema, as it names history, and no other table, by the
    current schema, which it must find the package's tables in. A schema after the package's is never
    read, so its tables and functions of the package's names refuse nothing. The check costs a change
-   two catalog lookups of some 90 to 100 µs, about 0.2 ms of the 5 to 9 ms a change takes; on a
-   check, list or search it would add about a third, so these don't make it, and rely on the path.
-   `Filter`'s condition, which runs in a session of the host's, names them by the package's schema
-   instead ([Lists](#lists)), so that session needs only this step's rule for schemas before
-   pg_catalog.
+   a catalog lookup of some 90 to 100 µs in each transaction it runs, and one more before it where
+   it reads first: measured, 0.2 to 0.4 ms of the 5 to 9 ms a change takes; on a check, list or
+   search it would add about a third, so these don't make it, and rely on the path. `Filter`'s
+   condition, which runs in a session of the host's, names them by the package's schema instead
+   ([Lists](#lists)), so that session needs only this step's rule for schemas before pg_catalog.
 
 A role that may create temporary tables, as every role may unless `TEMPORARY` is revoked from
 `PUBLIC`, reads its session's own tables and types before any schema's of the same name until it
