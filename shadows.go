@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"strconv"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -18,9 +17,11 @@ import (
 // names it, holding a table or function of the same name has it read and written in their place.
 // An empty rbac_denies there lifted every deny from a change, which granted what a deny on its
 // scope removed from its actor, into the package's rbac_grants. So a change checks, in its first
-// statement before its transaction and its first in it, that the session finds every table and
-// function its statements name in one schema, not the session's temporary one, and refuses
-// otherwise (shadowsSQL). A schema after the package's is never read, and isn't refused.
+// statement before its transaction and its first in it, that the session finds every table its
+// statements name in one schema, not the session's temporary one, and refuses otherwise
+// (shadowsSQL); and its every batch names that schema alone on the search_path as its statements
+// run (changePin), so they call the package's functions whatever another schema holds. A schema
+// after the package's is never read, and isn't refused.
 
 // shadowTables are the package's tables a change's statements name, and rbac_group_members, which
 // they call, by their caller's search_path.
@@ -30,9 +31,8 @@ var shadowTables = []string{
 }
 
 // shadowFunctions are the package's functions a change's statements call, each by name and the
-// oids of its arguments' types, which are pg_catalog's own and so fixed, and by its signature: a
-// call naming a type for each argument takes the function of that very signature found first on
-// the search_path.
+// oids of its arguments' types, which are pg_catalog's own and so fixed, and by its signature, for
+// the check that the schema the tables are in holds each.
 var shadowFunctions = []struct{ name, args, signature string }{
 	{"rbac_tenant_keys", "25 1009", "rbac_tenant_keys(pg_catalog.text, pg_catalog.text[])"},
 	{"rbac_group_members", "25 1009 1184 1009 16", "rbac_group_members(pg_catalog.text, pg_catalog.text[], pg_catalog.timestamptz, pg_catalog.text[], pg_catalog.bool)"},
@@ -44,18 +44,14 @@ var shadowFunctions = []struct{ name, args, signature string }{
 // apart, each as its name, its schema's name in UTF-8 as hex, which no client_encoding converts, and
 // whether that is the session's temporary schema; or NULL where it finds every one in one schema,
 // not the temporary one. Each table is found by to_regclass, as a statement finds it, and each
-// function as the one of its signature in the schema the tables are in, which must be the only one
-// of its name the path finds (to_regproc): found among every schema holding one, its cost would
-// grow with the installations in the database. Only where it isn't are the others of its name read,
-// and one in a schema the path names before it, of its very signature, of its parameters and more
-// defaulted, or variadic, whose last parameter's elements stand for the package's last parameters,
-// found apart: a call naming the package's parameters alone takes the one the path finds first of
-// any, as each takes those very argument types, though the package's of its own signature is still
-// visible (pg_function_is_visible). One of rbac_expired_through(VARIADIC timestamptz[]) was so called
-// in place of the package's, and DeleteExpired recorded no time it deleted by, unrefused. Else the
-// one to_regprocedure finds by the signature, where the tables' schema holds none. Neither costs a
-// read of a catalog's rows by name on a session that finds the package's alone: a schema's name is
-// read only for a refusal.
+// function as the one of its very signature in the schema the tables are in, or, where that schema
+// holds none, where to_regprocedure finds one. Which function a call takes needs no finding here:
+// a change's statements name that schema alone on the search_path as they run (changePin), so no
+// function of a package function's name in another schema, of whatever parameters, is a candidate.
+// Found so, as listing the shapes a call could take one in, it missed one with a parameter more,
+// defaulted, and one variadic, whose expansions took the call. Neither costs a read of a catalog's
+// rows by name on a session that finds the package's alone: a schema's name is read only for a
+// refusal.
 var shadowsSQL = shadowsQuery(false)
 
 // pruneShadowsSQL is shadowsSQL for PruneHistory, which names history by the current schema, and
@@ -72,7 +68,7 @@ func shadowsQuery(prune bool) string {
 	}
 	functions := make([]string, len(shadowFunctions))
 	for i, f := range shadowFunctions {
-		functions[i] = "('" + f.name + "', '" + f.args + "', '" + f.signature + "', " + strconv.Itoa(strings.Count(f.args, " ")+1) + ")"
+		functions[i] = "('" + f.name + "', '" + f.args + "', '" + f.signature + "')"
 	}
 	current, temporary := "", ""
 	if prune {
@@ -84,34 +80,24 @@ func shadowsQuery(prune bool) string {
 	  SELECT c.relname::pg_catalog.text AS name, c.relnamespace AS ns FROM pg_catalog.pg_class c
 	  WHERE c.oid OPERATOR(pg_catalog.=) ANY (ARRAY[` + strings.Join(tables, ", ") + `]::pg_catalog.oid[])` + temporary + current + `
 	  UNION ALL
-	  SELECT f.name, CASE WHEN p.oid IS NOT NULL AND pg_catalog.to_regproc(f.name)::pg_catalog.oid OPERATOR(pg_catalog.=) p.oid THEN p.pronamespace
-	    ELSE coalesce((SELECT q.pronamespace FROM pg_catalog.pg_proc q JOIN pg_catalog.pg_namespace s ON s.oid OPERATOR(pg_catalog.=) q.pronamespace
-	        WHERE q.proname OPERATOR(pg_catalog.=) f.name::pg_catalog.name AND q.oid OPERATOR(pg_catalog.<>) p.oid
-	          AND q.pronamespace OPERATOR(pg_catalog.<>) pg_catalog.pg_my_temp_schema()
-	          AND (q.proargtypes OPERATOR(pg_catalog.=) f.args::pg_catalog.oidvector
-	            OR q.pronargs OPERATOR(pg_catalog.-) q.pronargdefaults OPERATOR(pg_catalog.<=) f.n
-	              AND pg_catalog.starts_with(q.proargtypes::pg_catalog.text, f.args OPERATOR(pg_catalog.||) ' ')
-	            OR q.provariadic OPERATOR(pg_catalog.<>) 0::pg_catalog.oid AND q.pronargs OPERATOR(pg_catalog.<=) f.n
-	              AND NOT EXISTS (SELECT FROM pg_catalog.generate_series(0, f.n OPERATOR(pg_catalog.-) 1) AS a(i)
-	                WHERE (pg_catalog.string_to_array(f.args, ' ')::pg_catalog.oid[])[a.i OPERATOR(pg_catalog.+) 1] OPERATOR(pg_catalog.<>)
-	                  CASE WHEN a.i OPERATOR(pg_catalog.<) (q.pronargs OPERATOR(pg_catalog.-) 1) THEN q.proargtypes[a.i] ELSE q.provariadic END))
-	          AND pg_catalog.array_position(pg_catalog.current_schemas(true), s.nspname) OPERATOR(pg_catalog.<)
-	            pg_catalog.array_position(pg_catalog.current_schemas(true), (SELECT h.nspname FROM pg_catalog.pg_namespace h
-	              WHERE h.oid OPERATOR(pg_catalog.=) p.pronamespace))
-	        ORDER BY pg_catalog.array_position(pg_catalog.current_schemas(true), s.nspname) LIMIT 1), p.pronamespace,
-	      (SELECT q.pronamespace FROM pg_catalog.pg_proc q WHERE q.oid OPERATOR(pg_catalog.=) pg_catalog.to_regprocedure(f.signature)::pg_catalog.oid)) END
-	  FROM (VALUES ` + strings.Join(functions, ", ") + `) AS f(name, args, signature, n)
+	  SELECT f.name, coalesce(p.pronamespace,
+	      (SELECT q.pronamespace FROM pg_catalog.pg_proc q WHERE q.oid OPERATOR(pg_catalog.=) pg_catalog.to_regprocedure(f.signature)::pg_catalog.oid))
+	  FROM (VALUES ` + strings.Join(functions, ", ") + `) AS f(name, args, signature)
 	  LEFT JOIN pg_catalog.pg_proc p ON p.proname OPERATOR(pg_catalog.=) f.name::pg_catalog.name
 	    AND p.proargtypes OPERATOR(pg_catalog.=) f.args::pg_catalog.oidvector
-	    AND p.pronamespace OPERATOR(pg_catalog.=) (SELECT c.relnamespace FROM pg_catalog.pg_class c
-	      WHERE c.oid OPERATOR(pg_catalog.=) pg_catalog.to_regclass('rbac_grants')::pg_catalog.oid))
-	SELECT CASE WHEN (SELECT pg_catalog.count(DISTINCT o.ns) OPERATOR(pg_catalog.<=) 1
-	    AND NOT coalesce(pg_catalog.bool_or(o.ns OPERATOR(pg_catalog.=) pg_catalog.pg_my_temp_schema()), false) FROM o WHERE o.ns IS NOT NULL) THEN NULL
-	  ELSE (SELECT pg_catalog.array_agg(o.name OPERATOR(pg_catalog.||) ' '
-	      OPERATOR(pg_catalog.||) pg_catalog.encode(pg_catalog.convert_to(n.nspname::pg_catalog.text, 'UTF8'), 'hex')
-	      OPERATOR(pg_catalog.||) ' ' OPERATOR(pg_catalog.||) (o.ns OPERATOR(pg_catalog.=) pg_catalog.pg_my_temp_schema())::pg_catalog.text)
-	    FROM o JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) o.ns) END)`
+	    AND p.pronamespace OPERATOR(pg_catalog.=) ` + tablesSchemaSQL + `)
+SELECT CASE WHEN (SELECT pg_catalog.count(DISTINCT o.ns) OPERATOR(pg_catalog.<=) 1
+    AND NOT coalesce(pg_catalog.bool_or(o.ns OPERATOR(pg_catalog.=) pg_catalog.pg_my_temp_schema()), false) FROM o WHERE o.ns IS NOT NULL) THEN NULL
+  ELSE (SELECT pg_catalog.array_agg(o.name OPERATOR(pg_catalog.||) ' '
+      OPERATOR(pg_catalog.||) pg_catalog.encode(pg_catalog.convert_to(n.nspname::pg_catalog.text, 'UTF8'), 'hex')
+      OPERATOR(pg_catalog.||) ' ' OPERATOR(pg_catalog.||) (o.ns OPERATOR(pg_catalog.=) pg_catalog.pg_my_temp_schema())::pg_catalog.text)
+    FROM o JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) o.ns) END)`
 }
+
+// tablesSchemaSQL is SQL for the oid of the schema the session's search_path finds rbac_grants in,
+// which, where shadowsSQL finds nothing apart, holds every one of the package's tables and functions
+// a change names.
+const tablesSchemaSQL = `(SELECT c.relnamespace FROM pg_catalog.pg_class c WHERE c.oid OPERATOR(pg_catalog.=) pg_catalog.to_regclass('rbac_grants')::pg_catalog.oid)`
 
 // currentSchema names the current schema among what shadowsSQL finds, for a prune.
 const currentSchema = "current_schema()"
@@ -168,39 +154,68 @@ func shadowsOn(ctx context.Context, q DB, sql string) error {
 	return nil
 }
 
-// batchMode is how a call's batch reads (plannedStepsOf): as of a time where past; and where
-// shadows is set, as for a change's first statement, it checks first that the session finds the
-// package's tables and functions in one schema, which clears it.
+// batchMode is how a call's batch reads (plannedStepsOf): as of a time where past; and where change
+// is set, as for every batch of a change, checking first where change.check is set, as for a
+// change's first statement and its transaction's first, that the session finds the package's tables
+// in one schema, and naming that schema alone on its search_path for its statements where pin is.
 type batchMode struct {
-	past    bool
-	shadows *bool
+	past   bool
+	change *changing
+	// pin is whether the batch names the change's schema on its search_path: where a statement of
+	// it calls a package function (pinning).
+	pin bool
+}
+
+// pinning is how for a batch of stmts: naming the change's schema alone on the search_path while
+// they run (changePin) where they are a change's and one names a package function, which only a
+// call of it does. Every other statement finds only the package's tables, which the change's
+// checks find in that schema, and naming it costs a batch two settings more, put back after.
+func (how batchMode) pinning(stmts ...statement) batchMode {
+	how.pin = false
+	if how.change == nil {
+		return how
+	}
+	for _, s := range stmts {
+		for _, f := range shadowFunctions {
+			if strings.Contains(s.sql, f.name) {
+				how.pin = true
+				return how
+			}
+		}
+	}
+	return how
+}
+
+// changing is a change's state across its statements: whether its next batch checks that the
+// session finds the package's tables and functions in one schema (shadowsSQL), as its first does
+// and its transaction's first, and the oid of the schema its first check found them in, 0 until
+// then.
+type changing struct {
+	check  bool
+	schema uint32
 }
 
 func (a *Authorizer) batchMode() batchMode {
-	m := batchMode{past: a.asOf}
-	if a.shadows != nil && *a.shadows {
-		m.shadows = a.shadows
-	}
-	return m
+	return batchMode{past: a.asOf, change: a.pinned}
 }
 
-// forChange returns a for one change, as still does, whose first statement checks that the session
-// finds the package's tables and functions in one schema (guarded).
+// forChange returns a for one change, as still does, whose statements name the package's schema alone
+// on their search_path, checked by its first (guarded).
 func (a *Authorizer) forChange() *Authorizer {
 	return a.still().guarded()
 }
 
 // guarded returns a copy of a whose first statement, and its transaction's first (shadowsChecked),
-// check that the session finds the package's tables and functions in one schema, as every change's
-// do. But as of a time, where the views stand in for the tables by the search_path, as they must,
-// and every change is refused all the same (writable).
+// check that the session finds the package's tables and functions in one schema, and whose every
+// batch names that schema alone on its search_path as its statements run, as every change's do. But
+// as of a time, where the views stand in for the tables by the search_path, as they must, and every
+// change is refused all the same (writable).
 func (a *Authorizer) guarded() *Authorizer {
 	if a.asOf {
 		return a
 	}
 	b := *a
-	pending := true
-	b.shadows = &pending
+	b.pinned = &changing{check: true}
 	return &b
 }
 
@@ -210,17 +225,38 @@ func (a *Authorizer) guarded() *Authorizer {
 // Where no batch of fn's checked, it checks before the transaction ends, so a refusal rolls back
 // what fn wrote.
 func (a *Authorizer) shadowsChecked(ctx context.Context, fn func(pgx.Tx) error) func(pgx.Tx) error {
-	if a.shadows == nil {
+	if a.pinned == nil {
 		return fn
 	}
 	return func(tx pgx.Tx) error {
-		*a.shadows = true
+		a.pinned.check = true
 		if err := fn(tx); err != nil {
 			return err
 		}
-		if *a.shadows {
+		if a.pinned.check {
 			return shadowsOn(ctx, tx, shadowsSQL)
 		}
 		return nil
 	}
 }
+
+// changePin is SQL for a change's batch's first statement, after its other columns, keeping the
+// session's search_path in a variable of the package's own and naming on it, for the batch's
+// statements, the schema the change found the package's tables in alone, which its last statement
+// puts back (changeUnpin): so each of its calls of a package function takes the one there, whatever
+// functions of the name another schema the session's path names holds, of whatever parameters, as a
+// call takes one by its arguments' types before the order of the path. pg_catalog stays first, as it
+// is whenever a path doesn't name it, and the session's temporary schema is searched for no function.
+// The schema is the oid known where the change's first check found it, schema as its argument, or
+// else where the batch's check, its first statement's column before these, finds rbac_grants: it is
+// read before the path is named, as each column of a statement is read in turn, which the variables
+// of a setting's value kept and set rely on too. A schema dropped since names none, and the batch's
+// statements then find no table.
+func changePin(schema string) string {
+	return `pg_catalog.set_config('rbac.search_path', pg_catalog.current_setting('search_path'), true), pg_catalog.set_config('search_path',
+	  coalesce(pg_catalog.quote_ident((SELECT n.nspname FROM pg_catalog.pg_namespace n WHERE n.oid OPERATOR(pg_catalog.=) ` + schema + `)), ''), true)`
+}
+
+// changeUnpin is SQL for a change's batch's last statement, putting back the search_path changePin
+// kept.
+const changeUnpin = `pg_catalog.set_config('search_path', pg_catalog.current_setting('rbac.search_path'), true)`

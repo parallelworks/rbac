@@ -108,13 +108,15 @@ func historyRows(ctx context.Context, t *testing.T, h *harness, pkg string) int 
 	return n
 }
 
-// A change's statements find the package's tables and functions by the session's search_path, so
-// one that named another schema first, holding a table or function named as one of the package's,
-// had it read and written in their place: an empty rbac_denies there lifted every deny, so Apply
-// granted cluster.sudo, which a deny on the cluster removed from its actor, into the package's
-// rbac_grants. And a session's temporary table is searched before every schema. A change refuses
-// such a session as invalid, naming what it finds apart and where, before it writes anything.
-func TestAChangeRefusesASessionFindingAPackageTableOrFunctionApart(t *testing.T) {
+// A change's statements find the package's tables by the session's search_path, so one that named
+// another schema first, holding a table named as one of the package's, had it read and written in
+// their place: an empty rbac_denies there lifted every deny, so Apply granted cluster.sudo, which a
+// deny on the cluster removed from its actor, into the package's rbac_grants. And a session's
+// temporary table is searched before every schema. A change refuses such a session as invalid,
+// naming what it finds apart and where, before it writes anything. A function named as one of the
+// package's there it doesn't refuse, nor call: its statements name the package's schema alone on
+// their search_path, so it decides as on a session that names nothing else.
+func TestAChangeRefusesASessionFindingAPackageTableApart(t *testing.T) {
 	h := setup(t, func(c *rbac.Config) { c.Catalog = append(slices.Clone(c.Catalog), guardRole) })
 	ctx, cancel := context.WithTimeout(t.Context(), 120*time.Second)
 	defer cancel()
@@ -162,11 +164,18 @@ func TestAChangeRefusesASessionFindingAPackageTableOrFunctionApart(t *testing.T)
 		if _, err := h.pool.Exec(ctx, fmt.Sprintf(shadowObjects[object], shadow, pkg)); err != nil {
 			t.Fatal(err)
 		}
-		refuses(onShadow, object, "schema "+shadow)
 		drop := `DROP TABLE ` + shadow + `.` + object
 		if !strings.HasPrefix(shadowObjects[object], "CREATE TABLE") {
 			drop = `DROP FUNCTION ` + shadow + `.` + object
+			before := historyRows(ctx, t, h, pkg)
+			if err := onShadow.Apply(ctx, owner, cluster, sudo); !errors.Is(err, rbac.ErrDenied) {
+				t.Errorf("Apply of sudo with %s in schema %s: %v", object, shadow, err)
+			}
+			if after := historyRows(ctx, t, h, pkg); after != before {
+				t.Errorf("Apply of sudo with %s in schema %s wrote %d records", object, shadow, after-before)
+			}
 		} else {
+			refuses(onShadow, object, "schema "+shadow)
 			if _, err := single.Exec(ctx, `CREATE TEMPORARY TABLE `+object+` (LIKE `+pkg+`.`+object+`)`); err != nil {
 				t.Fatal(err)
 			}
@@ -327,13 +336,12 @@ func everyChange(t *testing.T) (*harness, func(*rbac.Authorizer) []namedCall) {
 }
 
 // A function of a package function's name taking one more parameter, defaulted, in a schema the
-// search_path names before the package's, is what a call naming the package's parameters takes,
-// though the package's of its own signature is still visible: one of rbac_tenant_keys giving no
+// search_path names before the package's, was what a call naming the package's parameters took,
+// though the package's of its own signature was still visible: one of rbac_tenant_keys giving no
 // key had DeletePrincipalEverywhere leave the principal exempt from a deny, so one of its id joining
-// again escaped it, and the change wasn't refused. A change refuses such a session as invalid,
-// naming the function and where it was found, and one named after the package's refuses nothing
-// (TestAChangeIgnoresPackageNamesInASchemaAfterItsOwn).
-func TestAChangeRefusesAnOverloadACallTakesOverAPackageFunction(t *testing.T) {
+// again escaped it, and the change wasn't refused. A change's statements name the package's schema
+// alone on their search_path, so they call the package's functions, whatever another schema holds.
+func TestAChangeTakesThePackagesFunctionOverOneOfAParameterMoreDefaulted(t *testing.T) {
 	h := setup(t, func(c *rbac.Config) { c.Catalog = append(slices.Clone(c.Catalog), guardRole) })
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
@@ -354,31 +362,12 @@ func TestAChangeRefusesAnOverloadACallTakesOverAPackageFunction(t *testing.T) {
 		if _, err := h.pool.Exec(ctx, fmt.Sprintf(defaultedObjects[object], shadow)); err != nil {
 			t.Fatal(err)
 		}
-		before := historyRows(ctx, t, h, pkg)
-		for name, call := range map[string]func() error{
-			"Apply": func() error {
-				return onShadow.Apply(ctx, owner, cluster, rbac.Change{Grant: []rbac.Binding{{Role: "cluster.login", Principal: identity("dan")}}})
-			},
-			"DeletePrincipalEverywhere": func() error { return onShadow.DeletePrincipalEverywhere(ctx, host, identity("x")) },
-		} {
-			if err := call(); !errors.Is(err, rbac.ErrInvalid) || !strings.Contains(err.Error(), object+" in schema "+shadow) {
-				t.Errorf("%s with %s of a defaulted parameter more in schema %s: %v", name, object, shadow, err)
-			}
-		}
-		var exempt []string
-		if err := h.pool.QueryRow(ctx, `SELECT exempt FROM `+pkg+`.rbac_denies WHERE id = 'd'`).Scan(&exempt); err != nil {
-			t.Fatal(err)
-		}
-		if after := historyRows(ctx, t, h, pkg); after != before || !slices.Equal(exempt, []string{"user:x"}) {
-			t.Errorf("with %s of a defaulted parameter more in schema %s, the changes wrote %d records, and the deny exempts %q", object, shadow, after-before, exempt)
-		}
-		if _, err := h.pool.Exec(ctx, `DROP FUNCTION `+shadow+`.`+object+`(`+defaultedSignatures[object]+`)`); err != nil {
-			t.Fatal(err)
-		}
 	}
-	// With none, both are made, and the deny exempts x no more.
+	if err := onShadow.Apply(ctx, owner, cluster, rbac.Change{Grant: []rbac.Binding{{Role: "cluster.login", Principal: identity("dan")}}}); err != nil {
+		t.Errorf("Apply with functions of a defaulted parameter more in schema %s: %v", shadow, err)
+	}
 	if err := onShadow.DeletePrincipalEverywhere(ctx, host, identity("x")); err != nil {
-		t.Fatal(err)
+		t.Errorf("DeletePrincipalEverywhere with functions of a defaulted parameter more in schema %s: %v", shadow, err)
 	}
 	var exempt []string
 	if err := h.pool.QueryRow(ctx, `SELECT exempt FROM `+pkg+`.rbac_denies WHERE id = 'd'`).Scan(&exempt); err != nil {
@@ -389,23 +378,14 @@ func TestAChangeRefusesAnOverloadACallTakesOverAPackageFunction(t *testing.T) {
 	}
 }
 
-// defaultedSignatures are the parameter types of defaultedObjects, to drop each.
-var defaultedSignatures = map[string]string{
-	"rbac_tenant_keys":     "text, text[], int",
-	"rbac_group_members":   "text, text[], timestamptz, text[], boolean, int[]",
-	"rbac_changes_grants":  "text[], int",
-	"rbac_expired_through": "timestamptz, int",
-}
-
 // A function of a package function's name ending in a variadic parameter of the package function's
-// last parameter's type, in a schema the search_path names before the package's, is what a call
-// naming the package's parameters takes, as its expansion takes those very types: one of
+// last parameter's type, in a schema the search_path names before the package's, was what a call
+// naming the package's parameters took, as its expansion takes those very types: one of
 // rbac_expired_through doing nothing had DeleteExpired delete what had expired and record no time it
 // deleted by, and one of rbac_group_members giving no member had DeleteGroup find no activation
-// resting on the group, and neither refused. A change refuses such a session as invalid, naming the
-// function and where it was found, and one named after the package's refuses nothing
-// (TestAChangeIgnoresPackageNamesInASchemaAfterItsOwn).
-func TestAChangeRefusesAVariadicOverloadACallTakesOverAPackageFunction(t *testing.T) {
+// resting on the group. A change's statements name the package's schema alone on their search_path,
+// so they call the package's functions, whatever another schema holds.
+func TestAChangeTakesThePackagesFunctionOverAVariadicOne(t *testing.T) {
 	tenantGroups := rbac.RoleDefinition{ID: "tenant.groups", Permissions: []rbac.Permission{rbac.ManageGroups}, ResourceTypes: []string{rbac.TenantScope}}
 	h := setup(t, func(c *rbac.Config) { c.Catalog = append(slices.Clone(c.Catalog), tenantGroups) })
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
@@ -424,50 +404,113 @@ func TestAChangeRefusesAVariadicOverloadACallTakesOverAPackageFunction(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	// left is how many grants, recorded times DeleteExpired deleted by, and groups the package holds.
-	left := func() (grants, expired, groups int) {
-		t.Helper()
-		if err := h.pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM `+pkg+`.rbac_grants WHERE principal = 'user:gone'),
-			(SELECT count(*) FROM `+pkg+`.rbac_expired), (SELECT count(*) FROM `+pkg+`.rbac_groups WHERE id = 'crew')`).Scan(&grants, &expired, &groups); err != nil {
-			t.Fatal(err)
-		}
-		return grants, expired, groups
-	}
 	for _, object := range slices.Sorted(maps.Keys(variadicObjects)) {
 		if _, err := h.pool.Exec(ctx, fmt.Sprintf(variadicObjects[object], shadow)); err != nil {
 			t.Fatal(err)
 		}
-		before := historyRows(ctx, t, h, pkg)
-		for name, call := range map[string]func() error{
-			"DeleteExpired": func() error { return second(onShadow.DeleteExpired(ctx)) },
-			"DeleteGroup":   func() error { return onShadow.DeleteGroup(ctx, admin, "t1", "crew") },
-		} {
-			if err := call(); !errors.Is(err, rbac.ErrInvalid) || !strings.Contains(err.Error(), object+" in schema "+shadow) {
-				t.Errorf("%s with %s of a variadic parameter in schema %s: %v", name, object, shadow, err)
-			}
-		}
-		if grants, expired, groups := left(); grants != 1 || expired != 0 || groups != 1 || historyRows(ctx, t, h, pkg) != before {
-			t.Errorf("with %s of a variadic parameter in schema %s, the changes left %d expired grants, %d times deleted by, %d groups, and wrote %d records",
-				object, shadow, grants, expired, groups, historyRows(ctx, t, h, pkg)-before)
-		}
-		if _, err := h.pool.Exec(ctx, `DROP FUNCTION `+shadow+`.`+object+`(`+variadicSignatures[object]+`)`); err != nil {
-			t.Fatal(err)
-		}
 	}
-	// With none, both are made, and DeleteExpired records the time it deleted by.
 	if _, err := onShadow.DeleteExpired(ctx); err != nil {
-		t.Fatal(err)
+		t.Errorf("DeleteExpired with functions of a variadic parameter in schema %s: %v", shadow, err)
 	}
 	if err := onShadow.DeleteGroup(ctx, admin, "t1", "crew"); err != nil {
+		t.Errorf("DeleteGroup with functions of a variadic parameter in schema %s: %v", shadow, err)
+	}
+	var grants, expired, groups int
+	if err := h.pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM `+pkg+`.rbac_grants WHERE principal = 'user:gone'),
+		(SELECT count(*) FROM `+pkg+`.rbac_expired), (SELECT count(*) FROM `+pkg+`.rbac_groups WHERE id = 'crew')`).Scan(&grants, &expired, &groups); err != nil {
 		t.Fatal(err)
 	}
-	if grants, expired, groups := left(); grants != 0 || expired != 1 || groups != 0 {
-		t.Errorf("with nothing found apart, the changes left %d expired grants, %d times deleted by and %d groups", grants, expired, groups)
+	if grants != 0 || expired != 1 || groups != 0 {
+		t.Errorf("with functions of a variadic parameter in schema %s, the changes left %d expired grants, %d times deleted by and %d groups", shadow, grants, expired, groups)
 	}
 }
 
-// variadicSignatures are the parameter types of variadicObjects, to drop each.
-var variadicSignatures = map[string]string{
-	"rbac_group_members":   "text, text[], timestamptz, text[], boolean[]",
-	"rbac_expired_through": "timestamptz[]",
+// pinTraps are functions of the package functions' names and very parameters, in a schema the
+// search_path names before the package's, each returning what no statement of the package's can
+// read, so a statement whose call took one fails as it is run, called or not, and raising where one
+// is called. %[1]s names the schema.
+var pinTraps = []string{
+	`CREATE FUNCTION %[1]s.rbac_tenant_keys(tenant text, keys text[]) RETURNS int LANGUAGE plpgsql AS $$BEGIN RAISE EXCEPTION 'taken'; END$$`,
+	`CREATE FUNCTION %[1]s.rbac_group_members(tenant text, groups text[], at timestamptz, principals text[], standing boolean)
+		RETURNS TABLE (taken int) LANGUAGE plpgsql AS $$BEGIN RAISE EXCEPTION 'taken'; END$$`,
+	`CREATE FUNCTION %[1]s.rbac_changes_grants(permissions text[]) RETURNS int LANGUAGE plpgsql AS $$BEGIN RAISE EXCEPTION 'taken'; END$$`,
+	`CREATE FUNCTION %[1]s.rbac_expired_through(through timestamptz) RETURNS SETOF int LANGUAGE plpgsql AS $$BEGIN RAISE EXCEPTION 'taken'; END$$`,
+}
+
+// Every statement of every call that writes calls the package's functions, whatever functions of
+// their names and very parameters a schema the session's search_path names before the package's
+// holds, as each batch names the package's schema alone on the search_path while its statements
+// run, and puts the session's back before the next, so a hook in the change's transaction reads by
+// the session's own. Under pgx's exec mode and simple protocol a statement is parsed as it runs, so
+// one that took such a function would fail; in the modes that prepare a batch's statements first,
+// pgx's default, that fails before any runs, as a function of an unreadable type fails to prepare,
+// and one that prepares is run by the package's (TestAChangeTakesThePackagesFunctionOverAVariadicOne).
+func TestEveryChangeTakesThePackagesFunctionsWhateverTheSearchPathNamesBefore(t *testing.T) {
+	for _, mode := range []pgx.QueryExecMode{pgx.QueryExecModeExec, pgx.QueryExecModeSimpleProtocol} {
+		t.Run(mode.String(), func(t *testing.T) {
+			h, run := everyChange(t)
+			ctx, cancel := context.WithTimeout(t.Context(), 120*time.Second)
+			defer cancel()
+			// Expired, a grant and a membership holding a place, so DeleteExpired calls
+			// rbac_expired_through for each table it removes from.
+			h.groups(t, "expiring")
+			h.as(t, "lapsed", "expiring")
+			for _, sql := range []string{
+				`INSERT INTO rbac_grants (tenant, scope_type, scope_id, principal_kind, principal_id, role, expires_at)
+					VALUES ('t1', 'cluster', 'c1', 'user', 'gone', 'cluster.login', pg_catalog.now() - interval '1 hour')`,
+				`UPDATE rbac_memberships SET expires_at = pg_catalog.now() - interval '1 hour' WHERE tenant = 't1' AND principal_id = 'lapsed'`,
+			} {
+				if _, err := h.pool.Exec(ctx, sql); err != nil {
+					t.Fatal(err)
+				}
+			}
+			h.now = time.Now()
+			shadow, pkg, pool := shadowSchema(t, h, true)
+			for _, def := range pinTraps {
+				if _, err := h.pool.Exec(ctx, fmt.Sprintf(def, shadow)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cfg := pool.Config().Copy()
+			cfg.ConnConfig.DefaultQueryExecMode = mode
+			modal, err := pgxpool.NewWithConfig(ctx, cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(modal.Close)
+			var paths []string
+			hooked := h.cfg
+			hooked.OnChange = func(ctx context.Context, tx pgx.Tx, e rbac.ChangeEvent) error {
+				var path string
+				if err := tx.QueryRow(ctx, `SELECT pg_catalog.current_setting('search_path')`).Scan(&path); err != nil {
+					return err
+				}
+				paths = append(paths, path)
+				return h.cfg.OnChange(ctx, tx, e)
+			}
+			onShadow, err := rbac.New(modal, hooked)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, c := range run(onShadow) {
+				if err := c.call(); err != nil {
+					t.Errorf("%s with functions of the package's names in schema %s: %v", c.name, shadow, err)
+				}
+			}
+			want := shadow + ", " + pkg
+			for _, path := range paths {
+				if path != want {
+					t.Errorf("a hook in a change's transaction read the search_path %q, not the session's %q", path, want)
+				}
+			}
+			var expired, lapsed int
+			if err := h.pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM `+pkg+`.rbac_expired),
+				(SELECT count(*) FROM `+pkg+`.rbac_memberships WHERE principal_id = 'lapsed')`).Scan(&expired, &lapsed); err != nil {
+				t.Fatal(err)
+			}
+			if len(paths) == 0 || expired == 0 || lapsed != 0 {
+				t.Errorf("%d hooks ran, %d times deleted by are recorded, %d lapsed memberships stand", len(paths), expired, lapsed)
+			}
+		})
+	}
 }

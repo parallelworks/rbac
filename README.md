@@ -1401,25 +1401,32 @@ have the server load a library or run a program of its choosing; and:
    place in checks, lists and searches: an empty `rbac_denies` there lifts every deny, so
    `Authorize` allows what one denies; `History` and `Export`, which name history by the current
    schema, read a schema named first, as step 4 says. A change refuses such a session, keeping
-   nothing it wrote, as `rbac.ErrInvalid` naming each table or function it found apart and the
-   schema it found it in: its first statement, and its transaction's first, check that the path
-   finds every table and function the change names in one schema, and none in the session's
-   temporary schema, which a path searches first unless it names it, and where none of the
-   transaction's statements did, one more checks before it ends, whose rollback, a savepoint's under
-   `WithTx`, undoes what the change wrote. Until changes refused it, an empty `rbac_denies` there
-   had `Apply` grant what a deny on its scope removed from its actor, into the package's
-   `rbac_grants`. A function is found by its name and parameters as a call finds it, so one of a
-   package function's name in a schema named before the package's, of its very parameters, of
-   those and more, defaulted, or variadic, as `rbac_expired_through(VARIADIC timestamptz[])`, whose
-   elements stand for the package function's last parameters, is found apart too. `PruneHistory`
-   checks so too, but for the temporary schema, as it names history, and no other table, by the
-   current schema, which it must find the package's tables in. A schema after the package's is never
-   read, so its tables and functions of the package's names refuse nothing. The check costs a change
-   a catalog lookup of some 90 to 100 µs in each transaction it runs, and one more before it where
-   it reads first: measured, 0.2 to 0.4 ms of the 5 to 9 ms a change takes; on a check, list or
-   search it would add about a third, so these don't make it, and rely on the path. `Filter`'s
-   condition, which runs in a session of the host's, names them by the package's schema instead
-   ([Lists](#lists)), so that session needs only this step's rule for schemas before pg_catalog.
+   nothing it wrote, as `rbac.ErrInvalid` naming each table it found apart and the schema it found
+   it in: its first statement, and its transaction's first, check that the path finds every table
+   the change names in one schema, and none in the session's temporary schema, which a path searches
+   first unless it names it, and where none of the transaction's statements did, one more checks
+   before it ends, whose rollback, a savepoint's under `WithTx`, undoes what the change wrote. Until
+   changes refused it, an empty `rbac_denies` there had `Apply` grant what a deny on its scope
+   removed from its actor, into the package's `rbac_grants`. The package's functions a change
+   doesn't find by the session's path: while its statements run, the search_path names that schema
+   alone, by the oid its first check found it by, and the session's is put back before any statement
+   of the host's or a hook's, so a function of a package function's name another schema holds, of
+   whatever parameters, is never called in its place. Found by the path, one of its very parameters
+   in a schema named before the package's, or of those and one more, defaulted, or variadic, as
+   `rbac_expired_through(VARIADIC timestamptz[])`, was taken over it, and a check listing the forms
+   a call could take missed the last two. In pgx's modes that prepare a statement before it runs, as
+   its default does, such a function returning what the statement can't read still fails it as it is
+   prepared: the change fails closed, with PostgreSQL's error. Where the tables' schema holds none
+   of one, it refuses too, naming where the path finds it. `PruneHistory` checks the tables so too,
+   but for the temporary schema, as it names history, and no other table, by the current schema,
+   which it must find the package's tables in. A schema after the package's is never read, so its
+   tables and functions of the package's names refuse nothing. The check costs a change a catalog
+   lookup of some 90 to 100 µs in each transaction it runs, and one more before it where it reads
+   first, and naming the schema nothing measurable: measured, 0.2 to 0.4 ms of the 5 to 9 ms a
+   change takes; on a check, list or search it would add about a third, so these don't make it, and
+   rely on the path. `Filter`'s condition, which runs in a session of the host's, names them by the
+   package's schema instead ([Lists](#lists)), so that session needs only this step's rule for
+   schemas before pg_catalog.
 
 A role that may create temporary tables, as every role may unless `TEMPORARY` is revoked from
 `PUBLIC`, reads its session's own tables and types before any schema's of the same name until it

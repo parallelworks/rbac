@@ -4934,7 +4934,7 @@ func (a *Authorizer) deleteExpired(ctx context.Context) (int64, error) {
 		expiring("rbac_grants", "id"),
 		expiring("rbac_eligibilities", "id"),
 		expiring("rbac_members", "ctid"),
-		func(tx pgx.Tx) (int64, int64, error) { return endMemberships(ctx, tx, now) },
+		func(tx pgx.Tx) (int64, int64, error) { return a.endMemberships(ctx, tx, now) },
 	} {
 		for {
 			// A batch that failed, even once its statement ran, removed nothing.
@@ -4980,9 +4980,9 @@ func (a *Authorizer) unmigratedExpiry(ctx context.Context, err error) error {
 // predate a join that committed, releasing a membership, while that statement ran, and leave the
 // place it made. Holding the membership, it waits on no change holding a place, which may roll
 // back the place's removal: it passes over that membership, for the next run.
-func endMemberships(ctx context.Context, tx pgx.Tx, now time.Time) (picked, all int64, err error) {
+func (a *Authorizer) endMemberships(ctx context.Context, tx pgx.Tx, now time.Time) (picked, all int64, err error) {
 	// Ordered, so a generic plan finds the batch by the index of expiries, as deleteExpired's.
-	rows, err := queryByIndexes(ctx, tx, `SELECT tenant, principal FROM rbac_memberships
+	rows, err := a.queryByIndexes(ctx, tx, `SELECT tenant, principal FROM rbac_memberships
 		WHERE expires_at <= least($1, pg_catalog.statement_timestamp()) ORDER BY expires_at LIMIT $2 FOR UPDATE SKIP LOCKED`, now, expiryBatch)
 	if err != nil {
 		return 0, 0, err
@@ -4994,7 +4994,7 @@ func endMemberships(ctx context.Context, tx pgx.Tx, now time.Time) (picked, all 
 	picked = int64(len(tenants))
 	// Those whose every place it now holds: no change can add one while it holds the membership,
 	// as a join holds the membership it joins with.
-	rows, err = queryByIndexes(ctx, tx, `SELECT p.tenant, p.principal FROM unnest($1::text[], $2::text[]) AS p(tenant, principal)
+	rows, err = a.queryByIndexes(ctx, tx, `SELECT p.tenant, p.principal FROM unnest($1::text[], $2::text[]) AS p(tenant, principal)
 		WHERE (SELECT pg_catalog.count(*) FROM rbac_members m WHERE m.tenant = p.tenant AND m.principal = p.principal) = (SELECT pg_catalog.count(*) FROM (
 		  SELECT FROM rbac_members m WHERE m.tenant = p.tenant AND m.principal = p.principal FOR UPDATE SKIP LOCKED) held)`,
 		tenants, principals)
@@ -5005,7 +5005,7 @@ func endMemberships(ctx context.Context, tx pgx.Tx, now time.Time) (picked, all 
 		return picked, 0, err
 	}
 	// Of the memberships alone: a place of an identity that is no member gives nothing, ended or not.
-	err = byIndexes(ctx, tx, stmt(into(&all), `
+	err = a.byIndexes(ctx, tx, stmt(into(&all), `
 		WITH ended AS (
 		  DELETE FROM rbac_memberships ms USING unnest($1::text[], $2::text[]) AS p(tenant, principal)
 		  WHERE ms.tenant = p.tenant AND ms.principal = p.principal

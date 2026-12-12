@@ -1154,10 +1154,10 @@ type Authorizer struct {
 	asOfViews    uint32
 	history      string
 	schema       string
-	// shadows, on a change's Authorizer, is set until a statement of the change has checked that the
-	// session finds the package's tables and functions in one schema (changing).
-	shadows *bool
-	roles   map[Role]RoleDefinition
+	// pinned, on a change's Authorizer, is what its statements have checked of the session's
+	// search_path and the schema they name alone on it (changing).
+	pinned *changing
+	roles  map[Role]RoleDefinition
 	// roleSets are the built-in roles' permissions and types as sets.
 	roleSets   map[Role]roleSet
 	containers map[string]bool
@@ -1238,13 +1238,15 @@ func (s typeSet) within(of typeSet) bool {
 // sessions, as AsOf's views stand in for the tables so, and so that path names the package's schema
 // first, before any schema another role may create in, after pg_catalog too: a table or function
 // named as one of the package's in a schema named before it is read in its place, as an empty
-// rbac_denies there lifting every deny, so Authorize allowed what one denied. A change refuses such
-// a session, and one whose temporary schema holds a table of a package's name, as ErrInvalid naming
-// what it found there, and keeps nothing it wrote: its first statement, and its transaction's
-// first, check that the path finds every table and function it names in one schema, and where none
+// rbac_denies there lifting every deny, so Authorize allowed what one denied. A change refuses a
+// session that finds a table of the package's apart from the others, or in its temporary schema, as
+// ErrInvalid naming what it found there, and keeps nothing it wrote: its first statement, and its
+// transaction's first, check that the path finds every table it names in one schema, and where none
 // of the transaction's did, one more before it ends, whose rollback undoes what the change wrote, a
-// savepoint's under WithTx. A check, list or search doesn't, and reads what the path finds.
-// Filter's condition alone names them by schema (README, History, step 5).
+// savepoint's under WithTx. And while its statements run they name that schema alone on the
+// search_path, and put the session's back, so they call the package's functions whatever functions
+// of their names another schema holds. A check, list or search doesn't, and reads what the path
+// finds. Filter's condition alone names them by schema (README, History, step 5).
 func New(db DB, cfg Config) (*Authorizer, error) {
 	if db == nil {
 		return nil, errors.New("rbac: nil DB")
@@ -1424,7 +1426,9 @@ func vocabulary(declared []Permission, given map[Permission]bool, roleTypes map[
 // Its statements find the package's tables by tx's search_path, which so names the package's schema
 // first, before any schema another role may create in, as New's DB's does (New): a table named as
 // one of the package's in a schema named before it, as an empty rbac_denies, is read in its place,
-// by a check, list or search, and a change refuses tx as ErrInvalid, keeping nothing it wrote there
+// by a check, list or search, and a change refuses tx as ErrInvalid, keeping nothing it wrote there,
+// and calls the package's functions whatever functions of their names another schema holds, naming
+// the package's schema alone on tx's search_path while its statements run and putting tx's back
 // (New).
 func (a *Authorizer) WithTx(tx pgx.Tx) *Authorizer {
 	// One AsOf gave reads its own transaction, whose views are the past: on another, it would read
@@ -1792,7 +1796,9 @@ func plannedQueryOf(ctx context.Context, how batchMode, q DB, settings []setting
 			return released(tx, finish(ctx, tx.Commit), false)
 		}}, nil
 	}
-	br := batcher.SendBatch(ctx, settingBatch(how, settings, stmt(nil, sql, args...)))
+	one := stmt(nil, sql, args...)
+	how = how.pinning(one)
+	br := batcher.SendBatch(ctx, settingBatch(how, settings, one))
 	// The first error the batch meets is the one returned, as closing it meets it again.
 	closing := func(err error) error {
 		if cerr := br.Close(); err == nil {
@@ -1938,6 +1944,7 @@ func plannedStepsOf(ctx context.Context, how batchMode, q DB, settings []setting
 	if !ok {
 		return savepoint(ctx, q, func(tx pgx.Tx) error { return plannedStepsOf(ctx, how, tx, settings, stmts...) })
 	}
+	how = how.pinning(stmts...)
 	br := batcher.SendBatch(ctx, settingBatch(how, settings, stmts...))
 	var rows pgx.Rows
 	defer func() {
@@ -1991,8 +1998,18 @@ func settingBatch(how batchMode, settings []setting, stmts ...statement) *pgx.Ba
 	if !how.past {
 		set = append(set, `coalesce(pg_catalog.current_setting('rbac.as_of', true), '')`)
 	}
-	if how.shadows != nil {
-		set = append(set, shadowsSQL)
+	if c := how.change; c != nil {
+		if c.check {
+			set = append(set, shadowsSQL, tablesSchemaSQL)
+		}
+		if how.pin {
+			schema := tablesSchemaSQL
+			if c.schema != 0 {
+				values = append(values, c.schema)
+				schema = fmt.Sprintf("$%d::pg_catalog.oid", len(values))
+			}
+			set, put = append(set, changePin(schema)), append(put, changeUnpin)
+		}
 	}
 	b := &pgx.Batch{}
 	b.Queue(`SELECT `+strings.Join(set, ", "), values...)
@@ -2008,11 +2025,12 @@ func settingBatch(how batchMode, settings []setting, stmts ...statement) *pgx.Ba
 // or its read left open, which AsOf says (ErrRollback), keeps its settings, and every table is then
 // read as it was, a grant deleted since allowing as before. So a call that isn't AsOf's refuses that
 // transaction, in the statement it sends first anyway, rather than read the past as the present.
-// And where how.shadows is set, as for a change's first statement, before its transaction and in
-// it, it reads too where the session finds the package's tables and functions (shadowsSQL), and
-// refuses one that finds them apart, clearing how.shadows where it doesn't.
+// And where how.change.check is set, as for a change's first statement, before its transaction and
+// in it, it reads too where the session finds the package's tables and functions (shadowsSQL), and
+// refuses one that finds them apart, clearing how.change.check where it doesn't and keeping the
+// schema it found them in, which the change's later batches name on their search_path (changePin).
 func settingsSet(br pgx.BatchResults, how batchMode) error {
-	if how.past && how.shadows == nil {
+	if how.past && how.change == nil {
 		_, err := br.Exec()
 		return err
 	}
@@ -2022,17 +2040,24 @@ func settingsSet(br pgx.BatchResults, how batchMode) error {
 	}
 	past := false
 	var found []string
+	var schema *uint32
 	if rows.Next() {
 		values := rows.RawValues()
 		n := len(values)
-		if how.shadows != nil {
-			dest := make([]any, n)
-			dest[n-1] = &found
-			if err := rows.Scan(dest...); err != nil {
-				rows.Close()
-				return err
+		if c := how.change; c != nil {
+			// changePin's two columns where it names the schema, after the check's two where it checks.
+			if how.pin {
+				n -= 2
 			}
-			n--
+			if c.check {
+				dest := make([]any, len(values))
+				dest[n-2], dest[n-1] = &found, &schema
+				if err := rows.Scan(dest...); err != nil {
+					rows.Close()
+					return err
+				}
+				n -= 2
+			}
 		}
 		past = !how.past && len(values[n-1]) > 0
 	}
@@ -2043,11 +2068,14 @@ func settingsSet(br pgx.BatchResults, how batchMode) error {
 	if past {
 		return errReadingThePast
 	}
-	if how.shadows != nil {
+	if c := how.change; c != nil && c.check {
 		if found != nil {
 			return shadowed(found)
 		}
-		*how.shadows = false
+		c.check = false
+		if c.schema == 0 && schema != nil {
+			c.schema = *schema
+		}
 	}
 	return nil
 }
