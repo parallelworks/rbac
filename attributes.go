@@ -1258,8 +1258,9 @@ func (c *converter) number(n string) ref.Val {
 // and the 19 can't decide how the number rounds, it shifts up to 800 of them, 60 bits at a time,
 // until the number's point is in place: 8.9884656743115790396e307, charged 3 as JSON text, took 30
 // µs, so 40,000 of them took a check 1.2 s to convert, and 600 digits near 1e-308 took 90 µs. Built
-// with Go 1.26, which this module allows, strconv does so too for a number of any length below the
-// smallest normal double or near the largest, as 5e-324 or 4e308, which took 14 and 30 µs. It skips
+// with Go 1.26, which this module allowed until it required Go 1.27, strconv did so too for a number
+// of any length below the smallest normal double or near the largest, as 5e-324 or 4e308, which took
+// 14 and 30 µs; Go 1.27 parses them at once, but they are charged as below all the same. It skips
 // an underscore between digits, as in 8.988_4656743115790396e307, and so does parseCost. So such a
 // number, or any below 1e-307 or from 1e308, costs 1 more for each power of ten between it and 1, up
 // to 330, past which strconv reads it as 0 or infinite at once, again for each 400 of its
@@ -1267,8 +1268,7 @@ func (c *converter) number(n string) ref.Val {
 // took no more than about 110 ns to parse on either version, whatever its digits and exponent. Any
 // other number of 19 significant digits or fewer, which strconv rounds at once, as one exactly
 // halfway between two doubles, costs nothing more, as does a hexadecimal one, which it reads 16
-// digits of, and inf or nan; but for one of 15 to 19 digits that Go 1.26's fast path can't round,
-// as 1776810790486016e20, which its fallback took up to 1.3 µs to, about 530 ns a unit.
+// digits of, and inf or nan.
 func parseCost[T string | []byte](n T) uint64 {
 	i := 0
 	if i < len(n) && (n[i] == '-' || n[i] == '+') {

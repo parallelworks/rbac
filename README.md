@@ -8,7 +8,8 @@ just-in-time access, in the shape of cloud IAM.
 go get github.com/parallelworks/rbac
 ```
 
-It needs Go 1.26 or later and is tested on PostgreSQL 18. It runs in FIPS 140-3 mode: it uses no
+It needs Go 1.27.5 or later, as earlier Go 1.27 releases decode JSON with a denial of service its
+code calls (GO-2026-7038), and is tested on PostgreSQL 18. It runs in FIPS 140-3 mode: it uses no
 cryptography outside the Go standard library.
 
 [Architecture](docs/architecture.md) maps how it works, with diagrams of its data, checks, changes,
@@ -452,16 +453,13 @@ replayed.
   empty maps took 108 ms, and each JSON text or slice of bytes charged as one value and a tenth of
   its length, a check took 80 ms to convert 79,000 texts of a byte, and a hook 76 ms to copy
   150,000 slices of a byte. A JSON number of more than 19 significant digits that its first 19
-  can't round, or of any length below 1e-307 or from 1e308, which built with Go 1.26 strconv parses
+  can't round, or of any length below 1e-307 or from 1e308, which strconv built with Go 1.26 parsed
   digit by digit however short (`5e-324` took 14 µs), costs more again, for each power of ten
   between it and 1 and for its digits, up to 1,070, as does a string `double()` converts in a
   condition, which parsing one digit by digit takes, reading an underscore between digits as
   strconv does: charged 3, 40,000 of `8.9884656743115790396e307` took a check 1.2 s to convert, and
-  so charged, a unit of parsing takes no more than about 110 ns on Go 1.27. Built with Go 1.26, a
-  number of 15 to 19 digits that 1.26 can't round at once, as `1776810790486016e20` (exactly
-  halfway between two doubles) or `1884579087778198e2`, takes up to about 1.3 µs, charged 2 to 4: 70,000 of them took a
-  check 74 ms to convert, about 530 ns a unit, so a check's budget of them about 85 ms. Build with
-  Go 1.27 for the bound above. A condition's
+  so charged, a unit of parsing takes no more than about 110 ns on Go 1.27. Go 1.27 parses a short
+  number below 1e-307 or from 1e308 at once, which is charged all the same. A condition's
   bound counts what parsing a literal string `double()` converts costs, and up to 1,070 for any
   other string of 5 bytes or more. Past that
   every condition reading an attribute fails, as it does where
