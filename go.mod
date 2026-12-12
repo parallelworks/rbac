@@ -1,8 +1,6 @@
 module github.com/parallelworks/rbac
 
-go 1.26.0
-
-toolchain go1.27.3
+go 1.27.5
 
 // Enforce FIPS 140-3 mode everywhere, including `go test`: non-approved
 // algorithms fail at runtime.

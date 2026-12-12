@@ -821,21 +821,18 @@ sequenceDiagram
   number, JSON text or a string a condition's `double()` converts, before it is parsed: charged 3,
   8.9884656743115790396e307 took 30 µs, so 40,000 in a JSON text took a check 1.2 s to convert, and
   a loop calling `double()` on one 38 ms within a condition's limit. So does a number of any length
-  below 1e-307 or from 1e308, which strconv built with Go 1.26, as this module allows, parses so
-  however short (5e-324 took 14 µs, 4e308 30), and `parseCost` skips an underscore between digits
-  and in the exponent, as strconv does, where 8.988_4656743115790396e307 took 29 µs charged 4. So
-  charged, parsing took no more than about 110 ns a unit on either version over about 9,000
-  random inputs to each, and 92 over 60,000 on Go 1.27. Built with Go 1.26, a number of 15 to 19
-  digits that its fast path (Eisel-Lemire) can't round falls back to a slower one: one exactly
-  halfway between two doubles, as 1776810790486016e20, or whose 128-bit product its own half-way
-  test rejects, as 1884579087778198e2. It took up to
-  1.3 µs, charged 2 to 4: 70,000 json.Number values took 74 ms for a charge of 140,013, about 530 ns
-  a unit, and a JSON text of them used a check's budget in 70 ms. That is left documented: telling
-  such numbers apart without parsing them means copying 1.26's test, which charged about a fifth of
-  ordinary floats more on Go 1.27 too, where the same numbers take 92 to 121 ns a unit. A
-  condition's bound counts what parsing a literal `double()` converts
-  costs (`literalString`), and for any other string of 5 bytes or more, the shortest that can be
-  out of range, as `1e308`, up to 1,070 (`parseBound`). So weighed, a unit
+  below 1e-307 or from 1e308, which strconv built with Go 1.26, as this module allowed until it
+  required Go 1.27, parsed so however short (5e-324 took 14 µs, 4e308 30), and `parseCost` skips
+  an underscore between digits and in the exponent, as strconv does, where
+  8.988_4656743115790396e307 took 29 µs charged 4. So charged, parsing took no more than about 110
+  ns a unit on either version over about 9,000 random inputs to each, and 92 over 60,000 on Go
+  1.27. Go 1.27 parses such a number at once, in 25 to 80 ns, and so one of 15 to 19 digits that
+  Go 1.26's fast path (Eisel-Lemire) couldn't round, as 1776810790486016e20 or
+  1884579087778198e2, which took Go 1.26 up to 1.3 µs, uncharged. The charge for a short number
+  below 1e-307 or from 1e308 is kept from when Go 1.26 built the module, more than Go 1.27 needs.
+  A condition's bound counts what parsing a literal `double()` converts costs (`literalString`),
+  and for any other string of 5 bytes or more, the shortest that can be out of range, as `1e308`,
+  up to 1,070 (`parseBound`). So weighed, a unit
   took 20 to 145 ns to convert (160 to 230 for lists or JSON arrays 3,000 to 9,999 deep, each
   level a call deeper, linear in their charge) and 25 to 400 ns to copy for a hook, a copied message the most, a
   dynamic one of the host's up to 361, and times an interface holds each in a zone of the host's
