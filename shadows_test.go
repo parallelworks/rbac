@@ -37,6 +37,22 @@ var shadowObjects = map[string]string{
 	"rbac_expired_through": `CREATE FUNCTION %[1]s.rbac_expired_through(through timestamptz) RETURNS void LANGUAGE sql AS 'SELECT'`,
 }
 
+// Overloads of the package's functions taking one more parameter, defaulted: a call naming the
+// package's parameters alone takes the one in the schema the search_path names first, as it would
+// one of the very signature, though the package's is still visible by its own. %[1]s names the
+// schema.
+var defaultedObjects = map[string]string{
+	"rbac_tenant_keys": `CREATE FUNCTION %[1]s.rbac_tenant_keys(tenant text, keys text[], more int DEFAULT 0) RETURNS text[]
+		IMMUTABLE LANGUAGE sql RETURN '{}'::text[]`,
+	"rbac_group_members": `CREATE FUNCTION %[1]s.rbac_group_members(tenant text, groups text[], at timestamptz, principals text[], standing boolean,
+		VARIADIC more int[] DEFAULT '{}') RETURNS TABLE (group_id text, principal text, guest boolean) STABLE LANGUAGE sql
+		AS 'SELECT NULL::text, NULL::text, false WHERE false'`,
+	"rbac_changes_grants": `CREATE FUNCTION %[1]s.rbac_changes_grants(permissions text[], more int DEFAULT 0) RETURNS boolean
+		IMMUTABLE LANGUAGE sql RETURN false`,
+	"rbac_expired_through": `CREATE FUNCTION %[1]s.rbac_expired_through(through timestamptz, more int DEFAULT 0) RETURNS void
+		LANGUAGE sql AS 'SELECT'`,
+}
+
 // shadowSchema makes a schema of the test's own, dropped as it ends, failed or not, and returns it
 // and the package's, quoted, and a pool whose sessions name it before the package's schema where
 // before, or after it.
@@ -171,6 +187,11 @@ func TestAChangeIgnoresPackageNamesInASchemaAfterItsOwn(t *testing.T) {
 			t.Fatalf("%s: %v", object, err)
 		}
 	}
+	for object, def := range defaultedObjects {
+		if _, err := h.pool.Exec(t.Context(), fmt.Sprintf(def, shadow)); err != nil {
+			t.Fatalf("%s with a defaulted parameter: %v", object, err)
+		}
+	}
 	after, err := rbac.New(pool, h.cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -286,4 +307,75 @@ func everyChange(t *testing.T) (*harness, func(*rbac.Authorizer) []namedCall) {
 			{"DeleteTenant", func() error { return a.DeleteTenant(ctx, host, "t9") }},
 		}
 	}
+}
+
+// A function of a package function's name taking one more parameter, defaulted, in a schema the
+// search_path names before the package's, is what a call naming the package's parameters takes,
+// though the package's of its own signature is still visible: one of rbac_tenant_keys giving no
+// key had DeletePrincipalEverywhere leave the principal exempt from a deny, so one of its id joining
+// again escaped it, and the change wasn't refused. A change refuses such a session as invalid,
+// naming the function and where it was found, and one named after the package's refuses nothing
+// (TestAChangeIgnoresPackageNamesInASchemaAfterItsOwn).
+func TestAChangeRefusesAnOverloadACallTakesOverAPackageFunction(t *testing.T) {
+	h := setup(t, func(c *rbac.Config) { c.Catalog = append(slices.Clone(c.Catalog), guardRole) })
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+	h.seed(t, grant(cluster.Scope(), "guard", rbac.User, "guardian"), grant(cluster.Scope(), "cluster.admin", rbac.User, "owner"))
+	owner := h.as(t, "owner")
+	h.as(t, "x")
+	h.as(t, "dan")
+	deny := rbac.Deny{ID: "d", Principals: []rbac.Principal{{Kind: rbac.Members, ID: "t1"}}, Exempt: []rbac.Principal{identity("x")}, Permissions: []rbac.Permission{root}}
+	if err := h.authz.SetDeny(ctx, h.as(t, "guardian"), cluster, deny); err != nil {
+		t.Fatal(err)
+	}
+	shadow, pkg, pool := shadowSchema(t, h, true)
+	onShadow, err := rbac.New(pool, h.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, object := range slices.Sorted(maps.Keys(defaultedObjects)) {
+		if _, err := h.pool.Exec(ctx, fmt.Sprintf(defaultedObjects[object], shadow)); err != nil {
+			t.Fatal(err)
+		}
+		before := historyRows(ctx, t, h, pkg)
+		for name, call := range map[string]func() error{
+			"Apply": func() error {
+				return onShadow.Apply(ctx, owner, cluster, rbac.Change{Grant: []rbac.Binding{{Role: "cluster.login", Principal: identity("dan")}}})
+			},
+			"DeletePrincipalEverywhere": func() error { return onShadow.DeletePrincipalEverywhere(ctx, host, identity("x")) },
+		} {
+			if err := call(); !errors.Is(err, rbac.ErrInvalid) || !strings.Contains(err.Error(), object+" in schema "+shadow) {
+				t.Errorf("%s with %s of a defaulted parameter more in schema %s: %v", name, object, shadow, err)
+			}
+		}
+		var exempt []string
+		if err := h.pool.QueryRow(ctx, `SELECT exempt FROM `+pkg+`.rbac_denies WHERE id = 'd'`).Scan(&exempt); err != nil {
+			t.Fatal(err)
+		}
+		if after := historyRows(ctx, t, h, pkg); after != before || !slices.Equal(exempt, []string{"user:x"}) {
+			t.Errorf("with %s of a defaulted parameter more in schema %s, the changes wrote %d records, and the deny exempts %q", object, shadow, after-before, exempt)
+		}
+		if _, err := h.pool.Exec(ctx, `DROP FUNCTION `+shadow+`.`+object+`(`+defaultedSignatures[object]+`)`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// With none, both are made, and the deny exempts x no more.
+	if err := onShadow.DeletePrincipalEverywhere(ctx, host, identity("x")); err != nil {
+		t.Fatal(err)
+	}
+	var exempt []string
+	if err := h.pool.QueryRow(ctx, `SELECT exempt FROM `+pkg+`.rbac_denies WHERE id = 'd'`).Scan(&exempt); err != nil {
+		t.Fatal(err)
+	}
+	if len(exempt) != 0 {
+		t.Errorf("after deleting x everywhere, the deny exempts %q", exempt)
+	}
+}
+
+// defaultedSignatures are the parameter types of defaultedObjects, to drop each.
+var defaultedSignatures = map[string]string{
+	"rbac_tenant_keys":     "text, text[], int",
+	"rbac_group_members":   "text, text[], timestamptz, text[], boolean, int[]",
+	"rbac_changes_grants":  "text[], int",
+	"rbac_expired_through": "timestamptz, int",
 }

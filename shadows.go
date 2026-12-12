@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -43,10 +44,15 @@ var shadowFunctions = []struct{ name, args, signature string }{
 // apart, each as its name, its schema's name in UTF-8 as hex, which no client_encoding converts, and
 // whether that is the session's temporary schema; or NULL where it finds every one in one schema,
 // not the temporary one. Each table is found by to_regclass, as a statement finds it, and each
-// function as the one of its signature in the schema the tables are in, which must be the one the
-// path finds first (pg_function_is_visible), else by to_regprocedure, which parses the signature:
-// found among every schema holding one, its cost would grow with the installations in the database.
-// Neither costs a read of a catalog's rows by name: a schema's name is read only for a refusal.
+// function as the one of its signature in the schema the tables are in, which must be the only one
+// of its name the path finds (to_regproc): found among every schema holding one, its cost would
+// grow with the installations in the database. Only where it isn't are the others of its name read,
+// and one in a schema the path names before it, of its very signature or of its parameters and more
+// defaulted, found apart: a call naming the package's parameters alone takes the one the path finds
+// first of either, though the package's of its own signature is still visible
+// (pg_function_is_visible); else the one to_regprocedure finds by the signature, where the tables'
+// schema holds none. Neither costs a read of a catalog's rows by name on a session that finds the
+// package's alone: a schema's name is read only for a refusal.
 var shadowsSQL = shadowsQuery(false)
 
 // pruneShadowsSQL is shadowsSQL for PruneHistory, which names history by the current schema, and
@@ -63,7 +69,7 @@ func shadowsQuery(prune bool) string {
 	}
 	functions := make([]string, len(shadowFunctions))
 	for i, f := range shadowFunctions {
-		functions[i] = "('" + f.name + "', '" + f.args + "', '" + f.signature + "')"
+		functions[i] = "('" + f.name + "', '" + f.args + "', '" + f.signature + "', " + strconv.Itoa(strings.Count(f.args, " ")+1) + ")"
 	}
 	current, temporary := "", ""
 	if prune {
@@ -75,9 +81,19 @@ func shadowsQuery(prune bool) string {
 	  SELECT c.relname::pg_catalog.text AS name, c.relnamespace AS ns FROM pg_catalog.pg_class c
 	  WHERE c.oid OPERATOR(pg_catalog.=) ANY (ARRAY[` + strings.Join(tables, ", ") + `]::pg_catalog.oid[])` + temporary + current + `
 	  UNION ALL
-	  SELECT f.name, CASE WHEN p.oid IS NOT NULL AND pg_catalog.pg_function_is_visible(p.oid) THEN p.pronamespace
-	    ELSE (SELECT q.pronamespace FROM pg_catalog.pg_proc q WHERE q.oid OPERATOR(pg_catalog.=) pg_catalog.to_regprocedure(f.signature)::pg_catalog.oid) END
-	  FROM (VALUES ` + strings.Join(functions, ", ") + `) AS f(name, args, signature)
+	  SELECT f.name, CASE WHEN p.oid IS NOT NULL AND pg_catalog.to_regproc(f.name)::pg_catalog.oid OPERATOR(pg_catalog.=) p.oid THEN p.pronamespace
+	    ELSE coalesce((SELECT q.pronamespace FROM pg_catalog.pg_proc q JOIN pg_catalog.pg_namespace s ON s.oid OPERATOR(pg_catalog.=) q.pronamespace
+	        WHERE q.proname OPERATOR(pg_catalog.=) f.name::pg_catalog.name AND q.oid OPERATOR(pg_catalog.<>) p.oid
+	          AND q.pronamespace OPERATOR(pg_catalog.<>) pg_catalog.pg_my_temp_schema()
+	          AND (q.proargtypes OPERATOR(pg_catalog.=) f.args::pg_catalog.oidvector
+	            OR q.pronargs OPERATOR(pg_catalog.-) q.pronargdefaults OPERATOR(pg_catalog.<=) f.n
+	              AND pg_catalog.starts_with(q.proargtypes::pg_catalog.text, f.args OPERATOR(pg_catalog.||) ' '))
+	          AND pg_catalog.array_position(pg_catalog.current_schemas(true), s.nspname) OPERATOR(pg_catalog.<)
+	            pg_catalog.array_position(pg_catalog.current_schemas(true), (SELECT h.nspname FROM pg_catalog.pg_namespace h
+	              WHERE h.oid OPERATOR(pg_catalog.=) p.pronamespace))
+	        ORDER BY pg_catalog.array_position(pg_catalog.current_schemas(true), s.nspname) LIMIT 1), p.pronamespace,
+	      (SELECT q.pronamespace FROM pg_catalog.pg_proc q WHERE q.oid OPERATOR(pg_catalog.=) pg_catalog.to_regprocedure(f.signature)::pg_catalog.oid)) END
+	  FROM (VALUES ` + strings.Join(functions, ", ") + `) AS f(name, args, signature, n)
 	  LEFT JOIN pg_catalog.pg_proc p ON p.proname OPERATOR(pg_catalog.=) f.name::pg_catalog.name
 	    AND p.proargtypes OPERATOR(pg_catalog.=) f.args::pg_catalog.oidvector
 	    AND p.pronamespace OPERATOR(pg_catalog.=) (SELECT c.relnamespace FROM pg_catalog.pg_class c
