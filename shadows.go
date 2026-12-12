@@ -19,9 +19,9 @@ import (
 // scope removed from its actor, into the package's rbac_grants. So a change checks, in its first
 // statement before its transaction and its first in it, that the session finds every table its
 // statements name in one schema, not the session's temporary one, and refuses otherwise
-// (shadowsSQL); and its every batch names that schema alone on the search_path as its statements
-// run (changePin), so they call the package's functions whatever another schema holds. A schema
-// after the package's is never read, and isn't refused.
+// (shadowsSQL); and each of its batches whose statements call a package function names that schema
+// alone on the search_path as they run (changePin, pinning), so they call the package's functions
+// whatever another schema holds. A schema after the package's is never read, and isn't refused.
 
 // shadowTables are the package's tables a change's statements name, and rbac_group_members, which
 // they call, by their caller's search_path.
@@ -199,17 +199,18 @@ func (a *Authorizer) batchMode() batchMode {
 	return batchMode{past: a.asOf, change: a.pinned}
 }
 
-// forChange returns a for one change, as still does, whose statements name the package's schema alone
-// on their search_path, checked by its first (guarded).
+// forChange returns a for one change, as still does, whose first statement checks the session, and
+// whose statements that call a package function name the package's schema alone on their search_path
+// (guarded).
 func (a *Authorizer) forChange() *Authorizer {
 	return a.still().guarded()
 }
 
 // guarded returns a copy of a whose first statement, and its transaction's first (shadowsChecked),
 // check that the session finds the package's tables and functions in one schema, and whose every
-// batch names that schema alone on its search_path as its statements run, as every change's do. But
-// as of a time, where the views stand in for the tables by the search_path, as they must, and every
-// change is refused all the same (writable).
+// batch calling a package function names that schema alone on its search_path as its statements run
+// (pinning), as every change's do. But as of a time, where the views stand in for the tables by the
+// search_path, as they must, and every change is refused all the same (writable).
 func (a *Authorizer) guarded() *Authorizer {
 	if a.asOf {
 		return a

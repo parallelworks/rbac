@@ -1243,10 +1243,11 @@ func (s typeSet) within(of typeSet) bool {
 // ErrInvalid naming what it found there, and keeps nothing it wrote: its first statement, and its
 // transaction's first, check that the path finds every table it names in one schema, and where none
 // of the transaction's did, one more before it ends, whose rollback undoes what the change wrote, a
-// savepoint's under WithTx. And while its statements run they name that schema alone on the
-// search_path, and put the session's back, so they call the package's functions whatever functions
-// of their names another schema holds. A check, list or search doesn't, and reads what the path
-// finds. Filter's condition alone names them by schema (README, History, step 5).
+// savepoint's under WithTx. And while its statements that call one of the package's functions run,
+// they name that schema alone on the search_path, and put the session's back, so they call the
+// package's functions whatever functions of their names another schema holds. A check, list or
+// search doesn't, and reads what the path finds. Filter's condition alone names them by schema
+// (README, History, step 5).
 func New(db DB, cfg Config) (*Authorizer, error) {
 	if db == nil {
 		return nil, errors.New("rbac: nil DB")
@@ -1428,7 +1429,7 @@ func vocabulary(declared []Permission, given map[Permission]bool, roleTypes map[
 // one of the package's in a schema named before it, as an empty rbac_denies, is read in its place,
 // by a check, list or search, and a change refuses tx as ErrInvalid, keeping nothing it wrote there,
 // and calls the package's functions whatever functions of their names another schema holds, naming
-// the package's schema alone on tx's search_path while its statements run and putting tx's back
+// the package's schema alone on tx's search_path while those statements run and putting tx's back
 // (New).
 func (a *Authorizer) WithTx(tx pgx.Tx) *Authorizer {
 	// One AsOf gave reads its own transaction, whose views are the past: on another, it would read
