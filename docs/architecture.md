@@ -2327,6 +2327,39 @@ name in a schema named before it, after pg_catalog too, is read in its place, wh
 `rbac_denies` lifted every deny. `Filter`'s condition alone runs in a session of the host's, whose
 path the package doesn't set, so it names them by the package's schema (Filter).
 
+A change can't name them by a schema, or the views couldn't stand in for them, so it refuses a
+session that finds its tables apart, keeping nothing it wrote (`shadowsSQL`, shadows.go). Each table
+is found by `to_regclass`, as a statement finds it, through the syscache, and their schemas read in
+one scan of `pg_class` by oid. The package's functions it doesn't find by the session's path: each
+batch of a change that calls one names on its search_path, as its statements run, the schema the
+change found the tables in alone (`changePin`), by the oid its first check found, kept in
+`rbac.search_path` and put back by the batch's last statement, as the planner settings are, so
+pg_catalog stays first, the temporary schema is searched for no function, and a call of a package
+function takes the package's whatever another schema on the session's path holds. PostgreSQL
+analyzes a cached statement again where it runs on another search_path than it was planned on, so
+the statements pgx prepares run against the named one too; one that prepares against a function of
+an unreadable type fails, fail closed. Found by the path, a call took a function of its very
+parameters in a schema named before the package's, or of those and one more, defaulted, or variadic,
+whose elements stand for the package function's last parameters, and a check that listed the forms a
+call could take missed those two: one of `rbac_tenant_keys` giving no key had
+`DeletePrincipalEverywhere` leave the principal exempt from a deny, and one of
+`rbac_expired_through(VARIADIC timestamptz[])` had `DeleteExpired` record no time it deleted by. So
+the check finds each function only as the one of its signature in the tables' schema, by `pg_proc`'s
+unique index, and where that holds none, where `to_regprocedure` finds one. It costs some 90 to 100
+µs, as a column of the first statement the change sends anyway, the one setting its planner settings
+(`settingBatch`), so no round trip, and, for a batch whose statements name a package function
+(`pinning`), naming the schema two more columns of its first statement and one of its last: the
+change's Authorizer (`forChange`, `guarded`), shared by its copies, holds the oid and whether the
+next batch checks (`changing`), its method forms (`batchMode`) add both, and `begin` has the
+transaction's first batch check again, as on a pool the statements before ran on another connection,
+whose path a host can set apart. Where no batch of the transaction's checked, a check runs on its
+own before the transaction ends, whose rollback undoes what the change wrote. It finds a table in
+the session's temporary schema, which a path searches first unless it names it, but `PruneHistory`'s
+(`pruneShadowsSQL`), which names history by the current schema and no other table, passes over the
+temporary schema and checks the current schema instead. As of a time, where the views must stand in
+for the tables, no change runs, and none checks (`writable`). A check, list or search doesn't check:
+it would add about a third of `Authorize`'s 290 µs.
+
 ## Bounds
 
 Every input that could grow without limit is bounded, so no call's cost depends on what a tenant

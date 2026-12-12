@@ -402,6 +402,11 @@ func PruneHistory(ctx context.Context, db DB, before time.Time, through Cursor) 
 // deleted, and the last record it judged, which the next window starts after: nil for a window that
 // held no record.
 func pruneWindow(ctx context.Context, tx pgx.Tx, before time.Time, through Cursor, from, most int64) (n int64, next *int64, err error) {
+	// First, as history is found by the current schema, which a schema named before the package's
+	// would be (pruneShadowsSQL): a statement of its own, as a prune is no change's hot path.
+	if err := shadowsOn(ctx, tx, pruneShadowsSQL); err != nil {
+		return 0, nil, err
+	}
 	schema, err := historySchema(ctx, tx)
 	if err != nil {
 		return 0, nil, err

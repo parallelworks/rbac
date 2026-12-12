@@ -81,7 +81,7 @@ func (e *InvalidError) Unwrap() error { return e.Err }
 // Config.ValidateGrant run before the transaction, on what the Authorizer runs on;
 // Config.OnChange runs in it with the grants that changed.
 func (a *Authorizer) Apply(ctx context.Context, actor Subject, on Resource, c Change) (err error) {
-	a = a.still()
+	a = a.forChange()
 	defer a.refused(ctx, &err, on.Tenant, actor.Principal, "Apply")
 	defer conflicting(&err)
 	if err := a.check(on); err != nil {
@@ -580,7 +580,7 @@ func readCommitted(what, level string) error {
 // bounded as Apply bounds them. Grants from SourceActivation are refused, as only Activate makes
 // them: a restore leaves them out.
 func (a *Authorizer) Import(ctx context.Context, actor Principal, tenant string, grants []Grant) (err error) {
-	a = a.still()
+	a = a.forChange()
 	defer a.refused(ctx, &err, tenant, actor, "Import")
 	defer conflicting(&err)
 	if !validID(tenant) {
@@ -3514,6 +3514,7 @@ func (a *Authorizer) begin(ctx context.Context, fn func(pgx.Tx) error) error {
 	if err := a.writable(); err != nil {
 		return err
 	}
+	fn = a.shadowsChecked(ctx, fn)
 	if a.clock == nil {
 		return begin(ctx, a.db, fn)
 	}
@@ -4349,7 +4350,7 @@ func (a *Authorizer) Grants(ctx context.Context, tenant string, f GrantFilter) (
 // and principals until the transaction ends, or past 64 the tenant, as Import does. A scope of a
 // type the host doesn't have is refused as invalid, as DeleteScopes refuses it.
 func (a *Authorizer) DeleteGrants(ctx context.Context, actor Principal, tenant string, grants []Grant) (err error) {
-	a = a.still()
+	a = a.forChange()
 	defer a.refused(ctx, &err, tenant, actor, "DeleteGrants")
 	defer conflicting(&err)
 	if !validID(tenant) {
@@ -4406,7 +4407,7 @@ func (a *Authorizer) DeleteGrants(ctx context.Context, actor Principal, tenant s
 
 // DeleteScope removes every grant, eligibility and deny on a scope, as DeleteScopes does.
 func (a *Authorizer) DeleteScope(ctx context.Context, actor Principal, tenant string, s Scope) (err error) {
-	a = a.still()
+	a = a.forChange()
 	defer a.refused(ctx, &err, tenant, actor, "DeleteScope")
 	defer conflicting(&err)
 	return a.deleteScopes(ctx, actor, tenant, "DeleteScope", []Scope{s})
@@ -4427,7 +4428,7 @@ func (a *Authorizer) DeleteScope(ctx context.Context, actor Principal, tenant st
 // lists a permission of it, so to retire a type, keep one listed there until its scopes are
 // deleted; DeletePrincipal, DeletePrincipalEverywhere and DeleteTenant remove grants on any type.
 func (a *Authorizer) DeleteScopes(ctx context.Context, actor Principal, tenant string, scopes []Scope) (err error) {
-	a = a.still()
+	a = a.forChange()
 	defer a.refused(ctx, &err, tenant, actor, "DeleteScopes")
 	defer conflicting(&err)
 	return a.deleteScopes(ctx, actor, tenant, "DeleteScopes", scopes)
@@ -4461,7 +4462,7 @@ func (a *Authorizer) deleteScopes(ctx context.Context, actor Principal, tenant, 
 // SetDeny and SetEligibility take no lock of the identities they name, is left naming it, as if set
 // after it, for a later removal. A deny naming it still binds it, as it would if it joined again.
 func (a *Authorizer) DeletePrincipal(ctx context.Context, actor Principal, tenant string, p Principal) (err error) {
-	a = a.still()
+	a = a.forChange()
 	defer a.refused(ctx, &err, tenant, actor, "DeletePrincipal")
 	defer conflicting(&err)
 	if !p.wellFormed(tenant) {
@@ -4496,7 +4497,7 @@ func leaving(p Principal) deletion {
 // removes the rest. Under WithTx every batch is in the host's transaction, and its locks last until
 // that ends.
 func (a *Authorizer) DeletePrincipalEverywhere(ctx context.Context, actor, p Principal) (err error) {
-	a = a.still()
+	a = a.forChange()
 	defer a.refused(ctx, &err, "", actor, "DeletePrincipalEverywhere")
 	defer conflicting(&err)
 	// A group is its tenant's alone: one with its id elsewhere is another.
@@ -4576,7 +4577,7 @@ func (a *Authorizer) DeletePrincipalEverywhere(ctx context.Context, actor, p Pri
 // DeleteTenant removes every grant, eligibility, custom role, deny, membership and group in a
 // tenant, as actor, so a tenant created later with its id starts with none.
 func (a *Authorizer) DeleteTenant(ctx context.Context, actor Principal, tenant string) (err error) {
-	a = a.still()
+	a = a.forChange()
 	defer a.refused(ctx, &err, tenant, actor, "DeleteTenant")
 	defer conflicting(&err)
 	return a.delete(ctx, actor, tenant, "DeleteTenant", func(tx pgx.Tx) error { return lockTenant(ctx, tx, tenant) },
@@ -4870,6 +4871,7 @@ func removing[T any](a *Authorizer, table, columns string, collect func(pgx.Rows
 // the application's database role executes in place of writing rbac_expired, and history records
 // it. A race PostgreSQL refuses matches ErrConflict.
 func (a *Authorizer) DeleteExpired(ctx context.Context) (n int64, err error) {
+	a = a.guarded()
 	defer a.refused(ctx, &err, "", Principal{}, "DeleteExpired")
 	defer conflicting(&err)
 	if err := a.writable(); err != nil {
@@ -4932,7 +4934,7 @@ func (a *Authorizer) deleteExpired(ctx context.Context) (int64, error) {
 		expiring("rbac_grants", "id"),
 		expiring("rbac_eligibilities", "id"),
 		expiring("rbac_members", "ctid"),
-		func(tx pgx.Tx) (int64, int64, error) { return endMemberships(ctx, tx, now) },
+		func(tx pgx.Tx) (int64, int64, error) { return a.endMemberships(ctx, tx, now) },
 	} {
 		for {
 			// A batch that failed, even once its statement ran, removed nothing.
@@ -4978,9 +4980,9 @@ func (a *Authorizer) unmigratedExpiry(ctx context.Context, err error) error {
 // predate a join that committed, releasing a membership, while that statement ran, and leave the
 // place it made. Holding the membership, it waits on no change holding a place, which may roll
 // back the place's removal: it passes over that membership, for the next run.
-func endMemberships(ctx context.Context, tx pgx.Tx, now time.Time) (picked, all int64, err error) {
+func (a *Authorizer) endMemberships(ctx context.Context, tx pgx.Tx, now time.Time) (picked, all int64, err error) {
 	// Ordered, so a generic plan finds the batch by the index of expiries, as deleteExpired's.
-	rows, err := queryByIndexes(ctx, tx, `SELECT tenant, principal FROM rbac_memberships
+	rows, err := a.queryByIndexes(ctx, tx, `SELECT tenant, principal FROM rbac_memberships
 		WHERE expires_at <= least($1, pg_catalog.statement_timestamp()) ORDER BY expires_at LIMIT $2 FOR UPDATE SKIP LOCKED`, now, expiryBatch)
 	if err != nil {
 		return 0, 0, err
@@ -4992,7 +4994,7 @@ func endMemberships(ctx context.Context, tx pgx.Tx, now time.Time) (picked, all 
 	picked = int64(len(tenants))
 	// Those whose every place it now holds: no change can add one while it holds the membership,
 	// as a join holds the membership it joins with.
-	rows, err = queryByIndexes(ctx, tx, `SELECT p.tenant, p.principal FROM unnest($1::text[], $2::text[]) AS p(tenant, principal)
+	rows, err = a.queryByIndexes(ctx, tx, `SELECT p.tenant, p.principal FROM unnest($1::text[], $2::text[]) AS p(tenant, principal)
 		WHERE (SELECT pg_catalog.count(*) FROM rbac_members m WHERE m.tenant = p.tenant AND m.principal = p.principal) = (SELECT pg_catalog.count(*) FROM (
 		  SELECT FROM rbac_members m WHERE m.tenant = p.tenant AND m.principal = p.principal FOR UPDATE SKIP LOCKED) held)`,
 		tenants, principals)
@@ -5003,7 +5005,7 @@ func endMemberships(ctx context.Context, tx pgx.Tx, now time.Time) (picked, all 
 		return picked, 0, err
 	}
 	// Of the memberships alone: a place of an identity that is no member gives nothing, ended or not.
-	err = byIndexes(ctx, tx, stmt(into(&all), `
+	err = a.byIndexes(ctx, tx, stmt(into(&all), `
 		WITH ended AS (
 		  DELETE FROM rbac_memberships ms USING unnest($1::text[], $2::text[]) AS p(tenant, principal)
 		  WHERE ms.tenant = p.tenant AND ms.principal = p.principal

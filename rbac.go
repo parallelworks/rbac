@@ -1154,7 +1154,10 @@ type Authorizer struct {
 	asOfViews    uint32
 	history      string
 	schema       string
-	roles        map[Role]RoleDefinition
+	// pinned, on a change's Authorizer, is what its statements have checked of the session's
+	// search_path and the schema they name alone on it (changing).
+	pinned *changing
+	roles  map[Role]RoleDefinition
 	// roleSets are the built-in roles' permissions and types as sets.
 	roleSets   map[Role]roleSet
 	containers map[string]bool
@@ -1235,8 +1238,16 @@ func (s typeSet) within(of typeSet) bool {
 // sessions, as AsOf's views stand in for the tables so, and so that path names the package's schema
 // first, before any schema another role may create in, after pg_catalog too: a table or function
 // named as one of the package's in a schema named before it is read in its place, as an empty
-// rbac_denies there lifting every deny, so Authorize allowed what one denied. Filter's condition
-// alone names them by schema (README, History, step 5).
+// rbac_denies there lifting every deny, so Authorize allowed what one denied. A change refuses a
+// session that finds a table of the package's apart from the others, or in its temporary schema, as
+// ErrInvalid naming what it found there, and keeps nothing it wrote: its first statement, and its
+// transaction's first, check that the path finds every table it names in one schema, and where none
+// of the transaction's did, one more before it ends, whose rollback undoes what the change wrote, a
+// savepoint's under WithTx. And while its statements that call one of the package's functions run,
+// they name that schema alone on the search_path, and put the session's back, so they call the
+// package's functions whatever functions of their names another schema holds. A check, list or
+// search doesn't, and reads what the path finds. Filter's condition alone names them by schema
+// (README, History, step 5).
 func New(db DB, cfg Config) (*Authorizer, error) {
 	if db == nil {
 		return nil, errors.New("rbac: nil DB")
@@ -1415,7 +1426,11 @@ func vocabulary(declared []Permission, given map[Permission]bool, roleTypes map[
 //
 // Its statements find the package's tables by tx's search_path, which so names the package's schema
 // first, before any schema another role may create in, as New's DB's does (New): a table named as
-// one of the package's in a schema named before it, as an empty rbac_denies, is read in its place.
+// one of the package's in a schema named before it, as an empty rbac_denies, is read in its place,
+// by a check, list or search, and a change refuses tx as ErrInvalid, keeping nothing it wrote there,
+// and calls the package's functions whatever functions of their names another schema holds, naming
+// the package's schema alone on tx's search_path while those statements run and putting tx's back
+// (New).
 func (a *Authorizer) WithTx(tx pgx.Tx) *Authorizer {
 	// One AsOf gave reads its own transaction, whose views are the past: on another, it would read
 	// the tables as they are now.
@@ -1739,7 +1754,7 @@ func queryByIndexes(ctx context.Context, q DB, sql string, args ...any) (pgx.Row
 
 // queryByIndexes is queryByIndexes for a call of a, which reads as of a time where a is AsOf's.
 func (a *Authorizer) queryByIndexes(ctx context.Context, q DB, sql string, args ...any) (pgx.Rows, error) {
-	return plannedQueryOf(ctx, a.asOf, q, indexed, sql, args...)
+	return plannedQueryOf(ctx, a.batchMode(), q, indexed, sql, args...)
 }
 
 // queryRowIndexed is queryIndexed of a statement read for one row, as QueryRow reads it.
@@ -1753,16 +1768,16 @@ func (a *Authorizer) queryRowIndexed(ctx context.Context, q DB, sql string, args
 // is read, so the error that statement or the batch meets is theirs. It reads as the present
 // (plannedStepsOf).
 func plannedQuery(ctx context.Context, q DB, settings []setting, sql string, args ...any) (pgx.Rows, error) {
-	return plannedQueryOf(ctx, false, q, settings, sql, args...)
+	return plannedQueryOf(ctx, batchMode{}, q, settings, sql, args...)
 }
 
 // plannedQuery is plannedQuery for a call of a, which reads as of a time where a is AsOf's.
 func (a *Authorizer) plannedQuery(ctx context.Context, q DB, settings []setting, sql string, args ...any) (pgx.Rows, error) {
-	return plannedQueryOf(ctx, a.asOf, q, settings, sql, args...)
+	return plannedQueryOf(ctx, a.batchMode(), q, settings, sql, args...)
 }
 
-// plannedQueryOf is plannedQuery, reading as of a time where past, as plannedStepsOf.
-func plannedQueryOf(ctx context.Context, past bool, q DB, settings []setting, sql string, args ...any) (pgx.Rows, error) {
+// plannedQueryOf is plannedQuery, reading as how says, as plannedStepsOf.
+func plannedQueryOf(ctx context.Context, how batchMode, q DB, settings []setting, sql string, args ...any) (pgx.Rows, error) {
 	batcher, ok := q.(interface {
 		SendBatch(context.Context, *pgx.Batch) pgx.BatchResults
 	})
@@ -1771,7 +1786,7 @@ func plannedQueryOf(ctx context.Context, past bool, q DB, settings []setting, sq
 		if err != nil {
 			return nil, err
 		}
-		rows, err := plannedQueryOf(ctx, past, tx, settings, sql, args...)
+		rows, err := plannedQueryOf(ctx, how, tx, settings, sql, args...)
 		if err != nil {
 			return nil, rollingBack(ctx, tx, err)
 		}
@@ -1782,7 +1797,9 @@ func plannedQueryOf(ctx context.Context, past bool, q DB, settings []setting, sq
 			return released(tx, finish(ctx, tx.Commit), false)
 		}}, nil
 	}
-	br := batcher.SendBatch(ctx, settingBatch(!past, settings, stmt(nil, sql, args...)))
+	one := stmt(nil, sql, args...)
+	how = how.pinning(one)
+	br := batcher.SendBatch(ctx, settingBatch(how, settings, one))
 	// The first error the batch meets is the one returned, as closing it meets it again.
 	closing := func(err error) error {
 		if cerr := br.Close(); err == nil {
@@ -1790,7 +1807,7 @@ func plannedQueryOf(ctx context.Context, past bool, q DB, settings []setting, sq
 		}
 		return err
 	}
-	if err := settingsSet(br, !past); err != nil {
+	if err := settingsSet(br, how); err != nil {
 		return nil, closing(err)
 	}
 	rows, err := br.Query()
@@ -1879,30 +1896,30 @@ func stmt(read func(pgx.Rows) error, sql string, args ...any) statement {
 // descending any index, and a session keeps the plan until the table is analyzed again, by when it
 // can have grown by thousands of pages: only the setting pins such a plan to an index.
 func byIndexes(ctx context.Context, tx DB, stmts ...statement) error {
-	return byIndexesOf(ctx, false, tx, stmts...)
+	return byIndexesOf(ctx, batchMode{}, tx, stmts...)
 }
 
 // byIndexes is byIndexes for a call of a, which reads as of a time where a is AsOf's.
 func (a *Authorizer) byIndexes(ctx context.Context, tx DB, stmts ...statement) error {
-	return byIndexesOf(ctx, a.asOf, tx, stmts...)
+	return byIndexesOf(ctx, a.batchMode(), tx, stmts...)
 }
 
-func byIndexesOf(ctx context.Context, past bool, tx DB, stmts ...statement) error {
+func byIndexesOf(ctx context.Context, how batchMode, tx DB, stmts ...statement) error {
 	if len(stmts) == 0 {
 		return nil
 	}
-	return plannedStepsOf(ctx, past, tx, indexed, stmts...)
+	return plannedStepsOf(ctx, how, tx, indexed, stmts...)
 }
 
 // planned runs sql on q with settings for its plan alone, and hands its rows to read, in one round
 // trip (plannedStepsOf), as the present.
 func planned(ctx context.Context, q DB, settings []setting, read func(pgx.Rows) error, sql string, args ...any) error {
-	return plannedStepsOf(ctx, false, q, settings, stmt(read, sql, args...))
+	return plannedStepsOf(ctx, batchMode{}, q, settings, stmt(read, sql, args...))
 }
 
 // planned is planned for a call of a, which reads as of a time where a is AsOf's.
 func (a *Authorizer) planned(ctx context.Context, q DB, settings []setting, read func(pgx.Rows) error, sql string, args ...any) error {
-	return plannedStepsOf(ctx, a.asOf, q, settings, stmt(read, sql, args...))
+	return plannedStepsOf(ctx, a.batchMode(), q, settings, stmt(read, sql, args...))
 }
 
 // plannedStepsOf runs stmts on q, in order, with settings for their plans alone, and hands each
@@ -1916,19 +1933,20 @@ func (a *Authorizer) planned(ctx context.Context, q DB, settings []setting, read
 // sends no batch, it runs in a savepoint of what its Begin begins. Nothing runs on the session
 // between the batch's statements, so no other read, of this schema's tables or another's, can change
 // the variables in between; a variable of each call of its own would add one more to the session for
-// good at every call. It reads as of a time only where past: for the Authorizer AsOf's read is
+// good at every call. It reads as of a time only where how.past: for the Authorizer AsOf's read is
 // given, and AsOf's own checks of its transaction, alone. Every other refuses a transaction AsOf's
 // settings stand in (settingsSet), whatever DB it was given: one a hook makes with New or WithTx of
 // the transaction the read's calls give it, of a DB wrapping that, or of a savepoint it begins there,
 // would read the time's rows by the present clock, as a grant deleted since allowing.
-func plannedStepsOf(ctx context.Context, past bool, q DB, settings []setting, stmts ...statement) (err error) {
+func plannedStepsOf(ctx context.Context, how batchMode, q DB, settings []setting, stmts ...statement) (err error) {
 	batcher, ok := q.(interface {
 		SendBatch(context.Context, *pgx.Batch) pgx.BatchResults
 	})
 	if !ok {
-		return savepoint(ctx, q, func(tx pgx.Tx) error { return plannedStepsOf(ctx, past, tx, settings, stmts...) })
+		return savepoint(ctx, q, func(tx pgx.Tx) error { return plannedStepsOf(ctx, how, tx, settings, stmts...) })
 	}
-	br := batcher.SendBatch(ctx, settingBatch(!past, settings, stmts...))
+	how = how.pinning(stmts...)
+	br := batcher.SendBatch(ctx, settingBatch(how, settings, stmts...))
 	var rows pgx.Rows
 	defer func() {
 		if rows != nil {
@@ -1938,7 +1956,7 @@ func plannedStepsOf(ctx context.Context, past bool, q DB, settings []setting, st
 			err = cerr
 		}
 	}()
-	if err := settingsSet(br, !past); err != nil {
+	if err := settingsSet(br, how); err != nil {
 		return err
 	}
 	for _, s := range stmts {
@@ -1969,7 +1987,7 @@ var unconverted = setting{"client_encoding", "UTF8"}
 
 // settingBatch is a batch setting settings, exactly and unconverted, keeping each one's value in a
 // variable of the package's own, running stmts, and putting each back.
-func settingBatch(live bool, settings []setting, stmts ...statement) *pgx.Batch {
+func settingBatch(how batchMode, settings []setting, stmts ...statement) *pgx.Batch {
 	settings = append(slices.Clone(settings), exactly, unconverted)
 	set, put, names := make([]string, len(settings)), make([]string, len(settings)), make([]any, 0, len(settings))
 	values := make([]any, 0, 2*len(settings))
@@ -1978,8 +1996,21 @@ func settingBatch(live bool, settings []setting, stmts ...statement) *pgx.Batch 
 		put[i] = fmt.Sprintf("pg_catalog.set_config($%d, pg_catalog.current_setting('rbac.' || $%[1]d), true)", i+1)
 		values, names = append(values, s.name, s.value), append(names, s.name)
 	}
-	if live {
+	if !how.past {
 		set = append(set, `coalesce(pg_catalog.current_setting('rbac.as_of', true), '')`)
+	}
+	if c := how.change; c != nil {
+		if c.check {
+			set = append(set, shadowsSQL, tablesSchemaSQL)
+		}
+		if how.pin {
+			schema := tablesSchemaSQL
+			if c.schema != 0 {
+				values = append(values, c.schema)
+				schema = fmt.Sprintf("$%d::pg_catalog.oid", len(values))
+			}
+			set, put = append(set, changePin(schema)), append(put, changeUnpin)
+		}
 	}
 	b := &pgx.Batch{}
 	b.Queue(`SELECT `+strings.Join(set, ", "), values...)
@@ -1995,8 +2026,12 @@ func settingBatch(live bool, settings []setting, stmts ...statement) *pgx.Batch 
 // or its read left open, which AsOf says (ErrRollback), keeps its settings, and every table is then
 // read as it was, a grant deleted since allowing as before. So a call that isn't AsOf's refuses that
 // transaction, in the statement it sends first anyway, rather than read the past as the present.
-func settingsSet(br pgx.BatchResults, live bool) error {
-	if !live {
+// And where how.change.check is set, as for a change's first statement, before its transaction and
+// in it, it reads too where the session finds the package's tables and functions (shadowsSQL), and
+// refuses one that finds them apart, clearing how.change.check where it doesn't and keeping the
+// schema it found them in, which the change's later batches name on their search_path (changePin).
+func settingsSet(br pgx.BatchResults, how batchMode) error {
+	if how.past && how.change == nil {
 		_, err := br.Exec()
 		return err
 	}
@@ -2005,9 +2040,27 @@ func settingsSet(br pgx.BatchResults, live bool) error {
 		return err
 	}
 	past := false
+	var found []string
+	var schema *uint32
 	if rows.Next() {
 		values := rows.RawValues()
-		past = len(values[len(values)-1]) > 0
+		n := len(values)
+		if c := how.change; c != nil {
+			// changePin's two columns where it names the schema, after the check's two where it checks.
+			if how.pin {
+				n -= 2
+			}
+			if c.check {
+				dest := make([]any, len(values))
+				dest[n-2], dest[n-1] = &found, &schema
+				if err := rows.Scan(dest...); err != nil {
+					rows.Close()
+					return err
+				}
+				n -= 2
+			}
+		}
+		past = !how.past && len(values[n-1]) > 0
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
@@ -2015,6 +2068,15 @@ func settingsSet(br pgx.BatchResults, live bool) error {
 	}
 	if past {
 		return errReadingThePast
+	}
+	if c := how.change; c != nil && c.check {
+		if found != nil {
+			return shadowed(found)
+		}
+		c.check = false
+		if c.schema == 0 && schema != nil {
+			c.schema = *schema
+		}
 	}
 	return nil
 }
